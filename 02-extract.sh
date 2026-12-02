@@ -327,7 +327,8 @@ fetch_archive() {
     log "  архив уже скачан"
     return 0
   fi
-  rm -f "$WORK/$z"
+  # Убираем и недокачанный файл, и старые .partial от прошлых попыток.
+  rm -f "$WORK/$z" "$WORK/$z".*.partial
   # Один поток с Яндекса часто даёт ~0.7 МБ/с, четыре — ~4 МБ/с.
   rclone copy "$SRC/$z" "$WORK" \
     --multi-thread-streams "$DL_STREAMS" \
