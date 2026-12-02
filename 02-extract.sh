@@ -339,10 +339,14 @@ for z in "${ARCHIVES[@]}"; do
   fi
 
   # Если распакованное осталось от прошлого запуска — не распаковываем заново.
-  if [ -n "$(find "$WORK/x" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+  # Маркер .current защищает от путаницы: папка x принадлежит конкретному архиву.
+  if [ "$(cat "$WORK/.current" 2>/dev/null)" = "$z" ] \
+     && [ -n "$(find "$WORK/x" -mindepth 1 -print -quit 2>/dev/null)" ]; then
     log "  уже распаковано, пропускаю 7z"
   else
+    rm -rf "$WORK/x"
     mkdir -p "$WORK/x"
+    printf '%s\n' "$z" > "$WORK/.current"
     log "  распаковка..."
     case "${z,,}" in
       *.zip)
@@ -384,7 +388,7 @@ for z in "${ARCHIVES[@]}"; do
 
   echo "$z" >> "$DONE"
   log "ok: $z"
-  rm -rf "$WORK/x" "$WORK/$z"
+  rm -rf "$WORK/x" "$WORK/$z" "$WORK/.current"
 done
 
 # ---------- PHASE 2: одиночные файлы ----------
