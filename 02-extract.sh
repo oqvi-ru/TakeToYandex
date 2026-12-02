@@ -3,6 +3,9 @@
 # 02-extract.sh — распаковывает архивы Takeout с Яндекс.Диска и заливает
 # содержимое обратно на Яндекс.Диск в папку GoogleTakeout.
 #
+# Этот же скрипт использует 03-direct.sh, когда источник — Google Диск
+# (тогда SRC=gdrive:Takeout, LOOSE_MODE=copy).
+#
 # Работает в два прохода:
 #   PHASE A — скачивает каждый архив и вытаскивает из него только *.json
 #             (сайдкары с датами/GPS), складывая их в общий индекс.
@@ -18,6 +21,7 @@
 #   bash 02-extract.sh --no-embed       # без метаданных, JSON заливаются как есть
 #   bash 02-extract.sh --dedupe         # + показать найденные дубли
 #   bash 02-extract.sh --dedupe --yes   # + реально удалить дубли
+#   bash 02-extract.sh --skip-harvest   # не скачивать архивы ради JSON (индекс готов)
 #
 # Скрипт можно прерывать и запускать заново: проход A продолжается с места
 # остановки, проход B пропускает уже обработанные архивы.
@@ -40,6 +44,8 @@ UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных провер
 TPSLIMIT="${TPSLIMIT:-8}"                # лимит запросов в секунду к Яндекс.Диску
 
 EMBED="${EMBED:-1}"                      # 1 — встраивать метаданные в файлы
+LOOSE_MODE="${LOOSE_MODE:-move}"         # move — перенести .MOV/.wav, copy — скопировать
+SKIP_HARVEST="${SKIP_HARVEST:-0}"        # 1 — не собирать сайдкары (индекс уже готов)
 
 YES=0
 DEDUPE=0
@@ -49,11 +55,12 @@ usage() {
 02-extract.sh — распаковка архивов Google Takeout на Яндекс.Диске.
 
 Использование:
-  bash 02-extract.sh [--dedupe] [--yes] [--no-embed]
+  bash 02-extract.sh [--dedupe] [--yes] [--no-embed] [--skip-harvest]
 
   --dedupe     найти дубли по md5 (одинаковое содержимое в одной папке)
   --yes        разрешить удаление (без него всё работает в режиме показа)
   --no-embed   не встраивать метаданные, JSON-сайдкары залить как есть
+  --skip-harvest  не собирать сайдкары (если индекс WORK/meta уже готов)
   -h, --help   показать эту справку
 
 Переменные окружения:
@@ -66,10 +73,11 @@ EOF
 
 for arg in "$@"; do
   case "$arg" in
-    --dedupe)    DEDUPE=1 ;;
-    --yes|-y)    YES=1 ;;
-    --no-embed)  EMBED=0 ;;
-    -h|--help)   usage; exit 0 ;;
+    --dedupe)      DEDUPE=1 ;;
+    --yes|-y)      YES=1 ;;
+    --no-embed)    EMBED=0 ;;
+    --skip-harvest) SKIP_HARVEST=1 ;;
+    -h|--help)     usage; exit 0 ;;
     *) echo "неизвестный аргумент: $arg (см. --help)" >&2; exit 2 ;;
   esac
 done
@@ -339,7 +347,7 @@ check_space() {
 }
 
 # ---------- PHASE A: сбор сайдкаров ----------
-if [ "$EMBED" -eq 1 ]; then
+if [ "$EMBED" -eq 1 ] && [ "$SKIP_HARVEST" -eq 0 ]; then
   log "=== PHASE A: сбор JSON-сайдкаров со всех архивов"
   log "    (каждый архив скачивается один раз, извлекаются только .json)"
   for z in "${ARCHIVES[@]}"; do
@@ -363,6 +371,8 @@ if [ "$EMBED" -eq 1 ]; then
     rm -f "$WORK/$z"
   done
   log "сайдкаров в индексе: $(find "$META" -name '*.json' | wc -l)"
+elif [ "$EMBED" -eq 1 ]; then
+  log "=== PHASE A пропущен (--skip-harvest): использую готовый индекс $META"
 else
   log "=== PHASE A пропущен (--no-embed)"
 fi
@@ -444,8 +454,10 @@ done
 
 # ---------- PHASE 2: одиночные файлы ----------
 # Google кладёт в корень Takeout отдельные .MOV/.wav, не входящие в архивы.
-# Их надо ПЕРЕНЕСТИ (moveto), а не копировать: так не тратится трафик.
-log "=== PHASE 2: одиночные файлы (.mov/.wav)"
+# В обычном режиме их надо ПЕРЕНЕСТИ (moveto): так не тратится трафик.
+# В прямом режиме (03-direct.sh) источник — Google, поэтому только COPY:
+# ничего в Google не удаляем.
+log "=== PHASE 2: одиночные файлы (.mov/.wav), режим: $LOOSE_MODE"
 
 PDIR=$(rclone lsf "$DST/Takeout" --dirs-only 2>/dev/null \
        | sed 's:/$::' \
@@ -458,18 +470,32 @@ rclone mkdir "$DESTP" 2>/dev/null || true
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   if grep -qxF "$f" "$LOOSE" 2>/dev/null; then
-    log "skip: $f (уже перенесён)"
+    if [ "$LOOSE_MODE" = "copy" ]; then
+      log "skip: $f (уже скопирован)"
+    else
+      log "skip: $f (уже перенесён)"
+    fi
     continue
   fi
   if rclone lsf "$DESTP" --files-only 2>/dev/null | grep -qxF "$f"; then
     log "уже в приёмнике: $f"
   else
-    log "move: $f"
-    if ! rclone moveto "$SRC/$f" "$DESTP/$f" \
-          --retries 20 --low-level-retries 50 \
-          --stats 15s --stats-one-line; then
-      log "!! не удалось перенести: $f"
-      exit 1
+    if [ "$LOOSE_MODE" = "copy" ]; then
+      log "copy: $f"
+      if ! rclone copyto "$SRC/$f" "$DESTP/$f" \
+            --retries 20 --low-level-retries 50 \
+            --stats 15s --stats-one-line; then
+        log "!! не удалось скопировать: $f"
+        exit 1
+      fi
+    else
+      log "move: $f"
+      if ! rclone moveto "$SRC/$f" "$DESTP/$f" \
+            --retries 20 --low-level-retries 50 \
+            --stats 15s --stats-one-line; then
+        log "!! не удалось перенести: $f"
+        exit 1
+      fi
     fi
   fi
   echo "$f" >> "$LOOSE"

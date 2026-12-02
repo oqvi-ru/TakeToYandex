@@ -1,126 +1,252 @@
 #!/usr/bin/env bash
 #
-# run.sh — одна команда для запуска и перезапуска миграции.
+# run.sh — меню и запуск Oqvi TakeToYandex.
 #
-#   bash run.sh                 # обновить скрипт и запустить в screen
-#   bash run.sh --fg            # то же, но в текущем терминале (без screen)
-#   bash run.sh --reset         # начать с нуля: удалить yandex:GoogleTakeout
-#   bash run.sh --reset --force # то же без вопроса-подтверждения
-#   bash run.sh --no-update     # не скачивать свежую версию с GitHub
+#   bash run.sh              # показать меню
+#   bash run.sh 1            # сразу действие 1 (скачать архивы в Яндекс)
+#   bash run.sh 2            # сразу действие 2 (распаковать архивы с Яндекса)
+#   bash run.sh 3            # сразу действие 3 (почистить Google Диск)
+#   bash run.sh 4            # сразу действие 4 (Google → распаковать → Яндекс)
+#   bash run.sh 0            # выход
 #
-# Скрипт сам:
-#   1. убивает старые процессы (02-extract.sh и его rclone);
-#   2. скачивает актуальный 02-extract.sh из репозитория;
-#   3. при --reset чистит приёмник и маркеры;
-#   4. запускает всё в screen (или в текущем терминале с --fg).
+# Модификаторы:
+#   --fg            запустить в текущем терминале, без screen
+#   --reset         перед действием 2/4 удалить yandex:GoogleTakeout и маркеры
+#   --force         не спрашивать подтверждения при --reset
+#   --yes           для действия 3 — удалить без вопроса
+#   --no-update     не скачивать свежие скрипты с GitHub
+#   --session NAME  имя screen-сессии (по умолчанию takeout)
+#
+# Репозиторий: https://github.com/oqvi-ru/TakeToYandex
 #
 set -uo pipefail
 
+REPO="https://github.com/oqvi-ru/TakeToYandex"
 RAW="${RAW:-https://raw.githubusercontent.com/oqvi-ru/TakeToYandex/main}"
-DIR="${DIR:-/root}"
+DIR="${DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 WORK="${WORK:-/srv/takeout}"
-SESSION="${SESSION:-extract}"
+SESSION="${SESSION:-takeout}"
 
+SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh)
+
+ACTION=""
 FG=0
 RESET=0
 FORCE=0
+YES=0
 UPDATE=1
+PASS=()
+
+ACTION_NAMES=(
+  [0]="выход"
+  [1]="Скачать архивы из Google в Яндекс"
+  [2]="Распаковать архивы с Яндекса"
+  [3]="Почистить Google Диск от архивов Takeout"
+  [4]="Google → распаковать → Яндекс (без копии архивов)"
+)
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-for a in "$@"; do
+while [ "$#" -gt 0 ]; do
+  a="$1"
   case "$a" in
-    --fg)        FG=1 ;;
-    --reset)     RESET=1 ;;
-    --force)     FORCE=1 ;;
-    --no-update) UPDATE=0 ;;
-    -h|--help)   usage; exit 0 ;;
+    0|1|2|3|4)     ACTION="$a" ;;
+    --fg)          FG=1 ;;
+    --reset)       RESET=1 ;;
+    --force)       FORCE=1 ;;
+    --yes|-y)      YES=1 ;;
+    --no-update)   UPDATE=0 ;;
+    --session)     shift; SESSION="${1:-takeout}" ;;
+    --session=*)   SESSION="${a#*=}" ;;
+    --dedupe|--no-embed|--skip-harvest) PASS+=("$a") ;;
+    -h|--help)     usage; exit 0 ;;
     *) echo "неизвестный аргумент: $a (см. --help)" >&2; exit 2 ;;
   esac
+  shift
 done
+
+# ---------- оформление ----------
+banner() {
+  printf '\033[1;36m%s\033[0m\n' "============================================================"
+  printf '\033[1m  Oqvi TakeToYandex\033[0m\n'
+  printf '  Google Takeout → Яндекс.Диск\n'
+  printf '  %s\n' "$REPO"
+  printf '\033[1;36m%s\033[0m\n' "============================================================"
+}
+
+menu() {
+  cat <<EOF
+
+  1  Скачать архивы из Google в Яндекс
+  2  Распаковать архивы с Яндекса
+  3  Почистить Google Диск от архивов Takeout
+  4  Google → распаковать → Яндекс (без копии архивов)
+
+  0  Выход
+
+EOF
+}
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
-say "1/4 останавливаю старые процессы"
-pkill -f '02-extract.sh' 2>/dev/null || true
-pkill -f "rclone copy $WORK" 2>/dev/null || true
-pkill -f 'rclone copy yandex:Takeout' 2>/dev/null || true
-sleep 1
-left=$(pgrep -af '02-extract.sh|rclone copy' || true)
-if [ -n "$left" ]; then
-  echo "$left"
-  echo "!! процессы всё ещё живы, попробуй ещё раз или убей вручную"
-  exit 1
-fi
-echo "чисто"
-
-if [ "$UPDATE" -eq 1 ]; then
-  say "2/4 обновляю 02-extract.sh"
-  if curl -fsSL "$RAW/02-extract.sh" -o "$DIR/02-extract.sh"; then
-    chmod +x "$DIR/02-extract.sh"
-    if bash -n "$DIR/02-extract.sh"; then
-      echo "обновлено: $DIR/02-extract.sh"
-    else
-      echo "!! синтаксис битый — не запускаю"
-      exit 1
-    fi
-  else
-    echo "!! не смог скачать обновление (нет сети?) — использую то, что есть"
+confirm() {
+  local prompt="$1"
+  if [ "$FORCE" -eq 1 ] || [ "$YES" -eq 1 ]; then
+    return 0
   fi
-else
-  say "2/4 обновление пропущено (--no-update)"
-fi
+  if [ ! -t 0 ]; then
+    echo "!! нет терминала для подтверждения (нужен --force или --yes)" >&2
+    return 1
+  fi
+  printf '%s [y/N] ' "$prompt"
+  read -r ans
+  case "$ans" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-if [ ! -f "$DIR/02-extract.sh" ]; then
-  echo "!! нет $DIR/02-extract.sh — скачай его из репозитория"
-  exit 1
-fi
-
-if [ "$RESET" -eq 1 ]; then
-  if [ "$FORCE" -ne 1 ] && [ -t 0 ]; then
-    printf 'Удалить yandex:GoogleTakeout и все маркеры, начать с нуля? [y/N] '
-    read -r ans
-    case "$ans" in
-      y|Y|yes|YES) ;;
-      *) echo "отмена"; exit 1 ;;
+# ---------- выбор действия ----------
+if [ -z "$ACTION" ]; then
+  if [ ! -t 0 ]; then
+    echo "!! нет терминала для меню. Укажи действие: bash run.sh 1|2|3|4" >&2
+    exit 2
+  fi
+  banner
+  while :; do
+    menu
+    printf 'Выбери пункт: '
+    read -r choice
+    case "$choice" in
+      0|1|2|3|4) ACTION="$choice"; break ;;
+      *) echo "нет такого пункта: $choice" ;;
     esac
+  done
+fi
+
+if [ "$ACTION" = "0" ]; then
+  echo "выход"
+  exit 0
+fi
+
+# ---------- уже что-то запущено? ----------
+RUN_PAT='(bash|/bin/bash) [^ ]*(01-download|02-extract|03-direct|04-clean-gdrive)\.sh'
+running=$(ps -eo pid=,args= 2>/dev/null | grep -E "$RUN_PAT" || true)
+if [ -n "$running" ]; then
+  echo
+  echo "Сейчас уже выполняется:"
+  printf '%s\n' "$running" | sed 's/^/  /'
+  if ! confirm "Остановить это и запустить выбранное действие?"; then
+    echo "отмена"
+    exit 1
   fi
-  say "3/4 чищу приёмник и состояние"
+  say "останавливаю старые процессы"
+  pkill -f '(bash|/bin/bash) .*(01-download|02-extract|03-direct|04-clean-gdrive)\.sh' 2>/dev/null || true
+  pkill -f "rclone .*${WORK}" 2>/dev/null || true
+  pkill -f 'rclone .*yandex:Takeout' 2>/dev/null || true
+  pkill -f 'rclone .*gdrive:Takeout' 2>/dev/null || true
+  pkill -f 'rclone .*yandex:GoogleTakeout' 2>/dev/null || true
+  sleep 1
+  left=$(ps -eo pid=,args= 2>/dev/null | grep -E "$RUN_PAT" || true)
+  if [ -n "$left" ]; then
+    printf '%s\n' "$left" | sed 's/^/  /'
+    echo "!! процессы всё ещё живы — убей вручную" >&2
+    exit 1
+  fi
+  echo "чисто"
+fi
+
+# ---------- обновление скриптов ----------
+if [ "$UPDATE" -eq 1 ]; then
+  say "обновляю скрипты из репозитория"
+  for s in "${SCRIPTS[@]}"; do
+    if curl -fsSL "$RAW/$s" -o "$DIR/$s" 2>/dev/null; then
+      chmod +x "$DIR/$s" 2>/dev/null || true
+      if bash -n "$DIR/$s" 2>/dev/null; then
+        echo "  ok: $s"
+      else
+        echo "  !! битый синтаксис: $s — останавливаюсь"
+        exit 1
+      fi
+    else
+      echo "  !! не скачался $s (нет сети?) — использую локальный"
+    fi
+  done
+else
+  say "обновление пропущено (--no-update)"
+fi
+
+for s in "${SCRIPTS[@]}"; do
+  if [ ! -f "$DIR/$s" ]; then
+    echo "!! нет $DIR/$s — скачай скрипты из $REPO" >&2
+    exit 1
+  fi
+done
+
+# ---------- сброс приёмника ----------
+if [ "$RESET" -eq 1 ]; then
+  if ! confirm "Удалить yandex:GoogleTakeout и все маркеры, начать с нуля?"; then
+    echo "отмена"
+    exit 1
+  fi
+  say "чищу приёмник и состояние"
   rclone purge yandex:GoogleTakeout 2>/dev/null || true
   rm -f "$HOME/.takeout-done" "$HOME/.takeout-harvested" "$HOME/.takeout-loose"
   rm -rf "$WORK/x" "$WORK/.current"
   echo "готово"
-else
-  say "3/4 состояние сохраняю — продолжу с места остановки"
 fi
 
-say "4/4 запускаю"
+# ---------- что запускаем ----------
+case "$ACTION" in
+  1) SCRIPT="01-download.sh"; ARGS=() ;;
+  2) SCRIPT="02-extract.sh";  ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
+  3) SCRIPT="04-clean-gdrive.sh"; ARGS=(); [ "$YES" -eq 1 ] && ARGS+=(--yes) ;;
+  4) SCRIPT="03-direct.sh";   ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
+esac
 
-if [ "$FG" -eq 1 ]; then
-  exec bash "$DIR/02-extract.sh"
+CMD="bash $(printf '%q' "$DIR/$SCRIPT")"
+for a in ${ARGS[@]+"${ARGS[@]}"}; do
+  CMD+=" $(printf '%q' "$a")"
+done
+
+ACTION_NAME="${ACTION_NAMES[$ACTION]}"
+say "запускаю: $ACTION_NAME"
+
+# Действие 3 короткое и интерактивное — ему screen не нужен.
+if [ "$ACTION" = "3" ]; then
+  exec bash "$DIR/$SCRIPT" ${ARGS[@]+"${ARGS[@]}"}
+fi
+
+if [ "$FG" -eq 1 ] || [ -n "${STY:-}" ]; then
+  [ -n "${STY:-}" ] && echo "ты уже внутри screen — запускаю в текущем окне"
+  exec bash "$DIR/$SCRIPT" ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 if ! command -v screen >/dev/null 2>&1; then
   echo "screen не установлен — запускаю в текущем терминале"
-  exec bash "$DIR/02-extract.sh"
+  exec bash "$DIR/$SCRIPT" ${ARGS[@]+"${ARGS[@]}"}
 fi
 
-# Старую сессию закрываем, чтобы точно стартовать заново.
+# Старую сессию с тем же именем закрываем, чтобы не путаться.
 screen -S "$SESSION" -X quit 2>/dev/null || true
 screen -wipe >/dev/null 2>&1 || true
 
 INNER="
 clear
-printf '\033[1;36m%s\033[0m\n' '════════════════════════════════════════════════════════════'
-printf '%s\n' '  Ты внутри screen-сессии: $SESSION'
-printf '%s\n' '  Отцепиться (процесс продолжит работать): Ctrl+A, затем D'
-printf '%s\n' '  Вернуться сюда позже: screen -r $SESSION'
-printf '%s\n' '  Прокрутка истории: Ctrl+A, затем [   (выход — q)'
-printf '\033[1;36m%s\033[0m\n' '════════════════════════════════════════════════════════════'
+printf '\033[1;36m============================================================\033[0m\n'
+printf '\033[1m  Oqvi TakeToYandex\033[0m\n'
+printf '  %s\n' '$REPO'
+printf '\033[1;36m============================================================\033[0m\n'
+printf '  Действие: %s\n' '$ACTION_NAME'
+printf '  Экран:    %s\n' '$SESSION'
+printf '  Отцепиться (процесс продолжит работать): Ctrl+A, затем D\n'
+printf '  Вернуться сюда: screen -r %s\n' '$SESSION'
+printf '  Прокрутка истории: Ctrl+A, затем [   (выход — q)\n'
+printf '\033[1;36m============================================================\033[0m\n'
 echo
-bash '$DIR/02-extract.sh'
+bash $CMD
 echo
 echo '=== завершено. Enter — закрыть окно'
 read
