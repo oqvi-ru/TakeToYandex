@@ -3,28 +3,35 @@
 # 02-extract.sh — распаковывает архивы Takeout с Яндекс.Диска и заливает
 # содержимое обратно на Яндекс.Диск в папку GoogleTakeout.
 #
-# Один архив за раз: скачали локально → распаковали → встроили метаданные
-# из JSON-сайдкаров в сами файлы (exiftool) → залили на Диск → удалили
-# локальную копию. Поэтому на сервере нужно место примерно в 2.5 раза
-# больше самого большого архива.
+# Работает в два прохода:
+#   PHASE A — скачивает каждый архив и вытаскивает из него только *.json
+#             (сайдкары с датами/GPS), складывая их в общий индекс.
+#   PHASE B — снова проходит архивы, распаковывает полностью, встраивает
+#             метаданные из индекса в фото и видео (exiftool) и заливает.
+#
+# Два прохода нужны потому, что Google режет Takeout по размеру и сайдкары
+# часто оказываются в других архивах, чем сами фото. Один проход в таком
+# случае не может сопоставить файл с его метаданными.
 #
 # Использование:
-#   bash 02-extract.sh                  # распаковка + встраивание метаданных
-#   bash 02-extract.sh --no-embed       # только даты файлов, JSON оставить
+#   bash 02-extract.sh                  # полный цикл (A + B)
+#   bash 02-extract.sh --no-embed       # без метаданных, JSON заливаются как есть
 #   bash 02-extract.sh --dedupe         # + показать найденные дубли
 #   bash 02-extract.sh --dedupe --yes   # + реально удалить дубли
 #
-# Скрипт можно прерывать и запускать заново: уже обработанные архивы
-# пропускаются, недокачанные — докачиваются, залитое — не заливается повторно.
+# Скрипт можно прерывать и запускать заново: проход A продолжается с места
+# остановки, проход B пропускает уже обработанные архивы.
 #
 set -uo pipefail
 
 SRC="${SRC:-yandex:Takeout}"             # где лежат архивы
 DST="${DST:-yandex:GoogleTakeout}"       # куда распаковывать
 WORK="${WORK:-/srv/takeout}"             # локальная рабочая папка
+META="${META:-$WORK/meta}"               # индекс сайдкаров (общий на все архивы)
 LOG="${LOG:-$HOME/takeout-extract.log}"  # лог (пишется и на экран, и в файл)
-DONE="${DONE:-$HOME/.takeout-done}"      # список уже распакованных архивов
-LOOSE="${LOOSE:-$HOME/.takeout-loose}"   # список уже перенесённых одиночных файлов
+DONE="${DONE:-$HOME/.takeout-done}"      # список распакованных архивов
+HARVESTED="${HARVESTED:-$HOME/.takeout-harvested}"  # список обработанных в проходе A
+LOOSE="${LOOSE:-$HOME/.takeout-loose}"   # список перенесённых одиночных файлов
 LOCK="${LOCK:-/tmp/takeout-extract.lock}"
 EMBED_PY="$WORK/.embed.py"
 
@@ -33,7 +40,6 @@ UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных провер
 TPSLIMIT="${TPSLIMIT:-8}"                # лимит запросов в секунду к Яндекс.Диску
 
 EMBED="${EMBED:-1}"                      # 1 — встраивать метаданные в файлы
-KEEP_JSON="${KEEP_JSON:-0}"              # 1 — оставить .json-сайдкары и залить их
 
 YES=0
 DEDUPE=0
@@ -43,12 +49,11 @@ usage() {
 02-extract.sh — распаковка архивов Google Takeout на Яндекс.Диске.
 
 Использование:
-  bash 02-extract.sh [--dedupe] [--yes] [--no-embed] [--keep-json]
+  bash 02-extract.sh [--dedupe] [--yes] [--no-embed]
 
   --dedupe     найти дубли по md5 (одинаковое содержимое в одной папке)
   --yes        разрешить удаление (без него всё работает в режиме показа)
-  --no-embed   не встраивать метаданные, только выставить даты файлов
-  --keep-json  не удалять .json-сайдкары после встраивания
+  --no-embed   не встраивать метаданные, JSON-сайдкары залить как есть
   -h, --help   показать эту справку
 
 Переменные окружения:
@@ -64,7 +69,6 @@ for arg in "$@"; do
     --dedupe)    DEDUPE=1 ;;
     --yes|-y)    YES=1 ;;
     --no-embed)  EMBED=0 ;;
-    --keep-json) KEEP_JSON=1 ;;
     -h|--help)   usage; exit 0 ;;
     *) echo "неизвестный аргумент: $arg (см. --help)" >&2; exit 2 ;;
   esac
@@ -98,33 +102,76 @@ command -v jq     >/dev/null 2>&1 || die "jq не установлен: apt inst
 rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
   || die "нет remote 'yandex' в конфиге rclone (см. README)"
 
-mkdir -p "$WORK" || die "не удалось создать $WORK"
-touch "$DONE" "$LOOSE"
-
-# ---------- помощник для встраивания метаданных ----------
-EMBED_OK=0
 if [ "$EMBED" -eq 1 ]; then
-  if command -v exiftool >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    EMBED_OK=1
-  else
-    log "!! exiftool или python3 не найдены — метаданные встраиваться не будут"
-    log "   поставь: apt install -y libimage-exiftool-perl python3"
-    log "   JSON-сайдкары останутся и будут залиты на Диск"
-  fi
+  command -v exiftool >/dev/null 2>&1 \
+    || die "exiftool не установлен: apt install libimage-exiftool-perl (или запусти с --no-embed)"
+  command -v python3 >/dev/null 2>&1 \
+    || die "python3 не установлен: apt install python3 (или запусти с --no-embed)"
 fi
 
-if [ "$EMBED_OK" -eq 1 ]; then
+mkdir -p "$WORK" "$META" || die "не удалось создать $WORK"
+touch "$DONE" "$HARVESTED" "$LOOSE"
+
+log "свободное место в $WORK:"
+df -h "$WORK" | tail -1
+
+# ---------- помощник: сайдкары и встраивание ----------
+if [ "$EMBED" -eq 1 ]; then
   cat > "$EMBED_PY" <<'PY'
 import datetime
 import json
 import os
+import shutil
 import sys
 
-root, args_out, del_out = sys.argv[1], sys.argv[2], sys.argv[3]
+mode, root, meta = sys.argv[1], sys.argv[2], sys.argv[3]
 
 IMAGE_EXT = {'.jpg', '.jpeg', '.heic', '.heif', '.png', '.tif', '.tiff',
              '.dng', '.webp', '.gif'}
 VIDEO_EXT = {'.mp4', '.mov', '.m4v', '.3gp', '.avi', '.mkv', '.webm'}
+
+
+def read_json(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def is_sidecar(path, data):
+    if path.endswith('.supplemental-metadata.json'):
+        return True
+    if not isinstance(data, dict):
+        return False
+    return (('photoTakenTime' in data or 'creationTime' in data)
+            and ('title' in data or 'url' in data))
+
+
+def harvest():
+    """Копирует сайдкары из распакованного дерева в общий индекс."""
+    listed = sys.argv[4]
+    n = 0
+    out = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if not name.lower().endswith('.json'):
+                continue
+            p = os.path.join(dirpath, name)
+            data = read_json(p)
+            if not is_sidecar(p, data):
+                continue
+            rel = os.path.relpath(p, root)
+            dst = os.path.join(meta, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not os.path.exists(dst):
+                shutil.copy2(p, dst)
+            out.append(p)
+            n += 1
+    with open(listed, 'w', encoding='utf-8') as f:
+        for p in out:
+            f.write(p + '\n')
+    print('  сайдкаров найдено: %d' % n)
 
 
 def exif_time(ts):
@@ -138,181 +185,147 @@ def exif_time(ts):
         t, datetime.timezone.utc).strftime('%Y:%m:%d %H:%M:%S')
 
 
-def read_json(path):
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            return json.load(f)
-    except Exception:
-        return None
+def embed():
+    """Собирает задания для exiftool по индексу сайдкаров."""
+    args_out = sys.argv[4]
+    args = []
+    embedded = 0
+
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.lower().endswith('.json'):
+                continue
+            media = os.path.join(dirpath, name)
+            ext = os.path.splitext(name)[1].lower()
+            is_image = ext in IMAGE_EXT
+            is_video = ext in VIDEO_EXT
+            if not (is_image or is_video):
+                continue
+
+            rel = os.path.relpath(media, root)
+            side = None
+            for cand in (rel + '.json', rel + '.supplemental-metadata.json'):
+                p = os.path.join(meta, cand)
+                if os.path.isfile(p):
+                    side = p
+                    break
+            if not side:
+                continue
+
+            data = read_json(side)
+            if not isinstance(data, dict):
+                continue
+
+            ts = None
+            for key in ('photoTakenTime', 'creationTime', 'takenTime'):
+                v = data.get(key)
+                if isinstance(v, dict) and v.get('timestamp'):
+                    ts = v['timestamp']
+                    break
+
+            if ts:
+                try:
+                    t = float(ts)
+                    os.utime(media, (t, t))
+                except Exception:
+                    pass
+
+            lines = []
+            stamp = exif_time(ts)
+            if stamp:
+                if is_image:
+                    lines.append('-DateTimeOriginal=' + stamp)
+                lines.append('-CreateDate=' + stamp)
+                lines.append('-ModifyDate=' + stamp)
+
+            if is_image:
+                geo = data.get('geoDataExif') or data.get('geoData')
+                if isinstance(geo, dict):
+                    try:
+                        lat = float(geo.get('latitude') or 0)
+                        lon = float(geo.get('longitude') or 0)
+                    except (TypeError, ValueError):
+                        lat = lon = 0.0
+                    if abs(lat) > 0.0001 or abs(lon) > 0.0001:
+                        lines.append('-GPSLatitude=%.8f' % abs(lat))
+                        lines.append('-GPSLatitudeRef=' + ('N' if lat >= 0 else 'S'))
+                        lines.append('-GPSLongitude=%.8f' % abs(lon))
+                        lines.append('-GPSLongitudeRef=' + ('E' if lon >= 0 else 'W'))
+
+                desc = data.get('description')
+                if isinstance(desc, str) and desc.strip():
+                    one = ' '.join(desc.split())
+                    lines.append('-ImageDescription=' + one)
+                    lines.append('-XMP:Description=' + one)
+
+            if not lines:
+                continue
+
+            args.append(media)
+            args.extend(lines)
+            args.append('-execute')
+            embedded += 1
+
+    with open(args_out, 'w', encoding='utf-8') as f:
+        if args:
+            f.write('\n'.join(args) + '\n')
+
+    print('  метаданные: файлов %d' % embedded)
 
 
-def media_for(jpath):
-    base = jpath[:-5]  # убираем ".json"
-    candidates = [base]
-    suffix = '.supplemental-metadata'
-    if base.endswith(suffix):
-        candidates.append(base[:-len(suffix)])
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    return None
-
-
-entries = {}   # media -> {ts, lat, lon, desc}
-sidecars = {}  # media -> [json, ...]
-
-for dirpath, _dirnames, filenames in os.walk(root):
-    for name in filenames:
-        if not name.lower().endswith('.json'):
-            continue
-        j = os.path.join(dirpath, name)
-        media = media_for(j)
-        if not media:
-            continue
-        data = read_json(j)
-        if not isinstance(data, dict):
-            continue
-
-        e = entries.setdefault(media, {})
-        sidecars.setdefault(media, []).append(j)
-
-        ts = None
-        for key in ('photoTakenTime', 'creationTime', 'takenTime'):
-            v = data.get(key)
-            if isinstance(v, dict) and v.get('timestamp'):
-                ts = v['timestamp']
-                break
-        if ts and 'ts' not in e:
-            e['ts'] = ts
-
-        geo = data.get('geoDataExif') or data.get('geoData')
-        if isinstance(geo, dict) and 'lat' not in e:
-            try:
-                lat = float(geo.get('latitude') or 0)
-                lon = float(geo.get('longitude') or 0)
-            except (TypeError, ValueError):
-                lat = lon = 0.0
-            if abs(lat) > 0.0001 or abs(lon) > 0.0001:
-                e['lat'] = lat
-                e['lon'] = lon
-
-        desc = data.get('description')
-        if isinstance(desc, str) and desc.strip() and 'desc' not in e:
-            e['desc'] = ' '.join(desc.split())
-
-args = []
-deletes = []
-embedded = 0
-
-for media, e in entries.items():
-    ts = e.get('ts')
-    if ts:
-        try:
-            t = float(ts)
-            os.utime(media, (t, t))
-        except Exception:
-            pass
-
-    ext = os.path.splitext(media)[1].lower()
-    is_image = ext in IMAGE_EXT
-    is_video = ext in VIDEO_EXT
-    if not (is_image or is_video):
-        continue
-
-    lines = []
-    stamp = exif_time(ts)
-    if stamp:
-        if is_image:
-            lines.append('-DateTimeOriginal=' + stamp)
-        lines.append('-CreateDate=' + stamp)
-        lines.append('-ModifyDate=' + stamp)
-
-    if is_image:
-        if 'lat' in e:
-            lat, lon = e['lat'], e['lon']
-            lines.append('-GPSLatitude=%.8f' % abs(lat))
-            lines.append('-GPSLatitudeRef=' + ('N' if lat >= 0 else 'S'))
-            lines.append('-GPSLongitude=%.8f' % abs(lon))
-            lines.append('-GPSLongitudeRef=' + ('E' if lon >= 0 else 'W'))
-        if 'desc' in e:
-            lines.append('-ImageDescription=' + e['desc'])
-            lines.append('-XMP:Description=' + e['desc'])
-
-    if not lines:
-        continue
-
-    args.append(media)
-    args.extend(lines)
-    args.append('-execute')
-    deletes.extend(sidecars.get(media, []))
-    embedded += 1
-
-with open(args_out, 'w', encoding='utf-8') as f:
-    if args:
-        f.write('\n'.join(args) + '\n')
-with open(del_out, 'w', encoding='utf-8') as f:
-    if deletes:
-        f.write('\n'.join(deletes) + '\n')
-
-print('  метаданные: файлов %d, сайдкаров %d' % (embedded, len(deletes)))
+if mode == 'harvest':
+    harvest()
+elif mode == 'embed':
+    embed()
+else:
+    sys.exit('неизвестный режим: ' + mode)
 PY
 fi
 
-# Встраивает метаданные из .json в сами файлы и удаляет сайдкары.
-embed_metadata() {
-  local dir="$1"
-  if [ "$EMBED_OK" -eq 1 ]; then
-    log "  встраиваю метаданные (exiftool)..."
-    if ! python3 "$EMBED_PY" "$dir" "$WORK/exif.args" "$WORK/json.del"; then
-      log "  !! помощник упал — JSON-сайдкары оставляю как есть"
-      return 0
-    fi
-    if [ -s "$WORK/exif.args" ]; then
-      if exiftool -common_args -overwrite_original -m -q -q \
-            -@ "$WORK/exif.args" >>"$LOG" 2>&1; then
-        if [ "$KEEP_JSON" -eq 0 ] && [ -s "$WORK/json.del" ]; then
-          tr '\n' '\0' < "$WORK/json.del" | xargs -0 rm -f
-          log "  сайдкары .json удалены (метаданные теперь внутри файлов)"
-        fi
-      else
-        log "  !! exiftool вернул ошибку — JSON-сайдкары оставляю"
-      fi
-    fi
-  else
-    # Без exiftool — хотя бы выставляем дату файла по сайдкару.
-    find "$dir" -name '*.json' -print0 2>/dev/null | while IFS= read -r -d '' j; do
-      f="${j%.json}"
-      [ -f "$f" ] || continue
-      ts=$(jq -r '.photoTakenTime.timestamp // .creationTime.timestamp // empty' "$j" 2>/dev/null)
-      [ -n "$ts" ] && touch -d "@$ts" "$f" 2>/dev/null
-    done
-  fi
+# Убирает сайдкары из дерева, предварительно сохранив их в индекс.
+harvest_tree() {
+  python3 "$EMBED_PY" harvest "$1" "$META" "$WORK/sidecars.local"
 }
 
-log "свободное место в $WORK:"
-df -h "$WORK" | tail -1
+# Встраивает метаданные из индекса в файлы дерева.
+embed_tree() {
+  python3 "$EMBED_PY" embed "$1" "$META" "$WORK/exif.args"
+  [ -s "$WORK/exif.args" ] || return 0
+  exiftool -common_args -overwrite_original -m -q -q \
+    -@ "$WORK/exif.args" >>"$LOG" 2>&1
+}
 
-# Собираем список архивов один раз.
+# ---------- список архивов ----------
 ARCHIVES=()
 while IFS= read -r z; do
   [ -n "$z" ] && ARCHIVES+=("$z")
 done < <(rclone lsf "$SRC" --files-only 2>/dev/null | grep -Ei '\.(zip|tgz|tar\.gz)$' | sort)
 
 [ "${#ARCHIVES[@]}" -gt 0 ] || die "в $SRC не найдено архивов (.zip/.tgz/.tar.gz)"
-
 log "архивов найдено: ${#ARCHIVES[@]}"
 
-# ---------- PHASE 1: распаковка ----------
-log "=== PHASE 1: распаковка архивов"
-for z in "${ARCHIVES[@]}"; do
-  if grep -qxF "$z" "$DONE" 2>/dev/null; then
-    log "skip: $z (уже распакован)"
-    continue
+# Скачивает архив в WORK, если его ещё нет (или он недокачан).
+fetch_archive() {
+  local z="$1"
+  local size have
+  size=$(rclone lsjson "$SRC/$z" 2>/dev/null \
+         | jq -r 'if type=="array" then (.[0].Size // 0) else (.Size // 0) end' 2>/dev/null)
+  size=${size:-0}
+  have=0
+  [ -f "$WORK/$z" ] && have=$(stat -c%s "$WORK/$z" 2>/dev/null || echo 0)
+  if [ "$size" -gt 0 ] && [ "$have" = "$size" ]; then
+    log "  архив уже скачан"
+    return 0
   fi
+  rm -f "$WORK/$z"
+  rclone copy "$SRC/$z" "$WORK" \
+    --retries 20 --low-level-retries 50 \
+    --stats 15s --stats-one-line
+}
 
-  log "archive: $z"
-
-  # Сколько нужно места: архив + распакованное (примерно x2.5).
+# Проверка свободного места под архив (нужно примерно x2.5).
+check_space() {
+  local z="$1" size need free
   size=$(rclone lsjson "$SRC/$z" 2>/dev/null \
          | jq -r 'if type=="array" then (.[0].Size // 0) else (.Size // 0) end' 2>/dev/null)
   size=${size:-0}
@@ -323,21 +336,48 @@ for z in "${ARCHIVES[@]}"; do
     log "!! мало места для $z: нужно ~$((need/1048576)) МиБ, свободно $((free/1048576)) МиБ"
     exit 1
   fi
+}
 
-  # Если архив уже скачан (остался от прошлого запуска) — не качаем заново.
-  have=0
-  [ -f "$WORK/$z" ] && have=$(stat -c%s "$WORK/$z" 2>/dev/null || echo 0)
-  if [ "$size" -gt 0 ] && [ "$have" = "$size" ]; then
-    log "  архив уже скачан, пропускаю загрузку"
-  else
-    rm -rf "$WORK/x" "$WORK/$z"
-    if ! rclone copy "$SRC/$z" "$WORK" \
-          --retries 20 --low-level-retries 50 \
-          --stats 15s --stats-one-line; then
-      log "!! не удалось скачать: $z"
-      exit 1
+# ---------- PHASE A: сбор сайдкаров ----------
+if [ "$EMBED" -eq 1 ]; then
+  log "=== PHASE A: сбор JSON-сайдкаров со всех архивов"
+  log "    (каждый архив скачивается один раз, извлекаются только .json)"
+  for z in "${ARCHIVES[@]}"; do
+    if grep -qxF "$z" "$HARVESTED" 2>/dev/null; then
+      log "skip: $z (сайдкары уже собраны)"
+      continue
     fi
+
+    log "harvest: $z"
+    fetch_archive "$z" || { log "!! не удалось скачать: $z"; exit 1; }
+
+    if ! 7z x -y -bso0 -bsp0 -o"$META" "$WORK/$z" '*.json' >/dev/null 2>&1; then
+      rc=$?
+      if [ "${rc:-1}" -gt 1 ]; then
+        log "!! не удалось извлечь JSON из $z (код $rc)"
+        exit 1
+      fi
+    fi
+
+    echo "$z" >> "$HARVESTED"
+    rm -f "$WORK/$z"
+  done
+  log "сайдкаров в индексе: $(find "$META" -name '*.json' | wc -l)"
+else
+  log "=== PHASE A пропущен (--no-embed)"
+fi
+
+# ---------- PHASE B: распаковка ----------
+log "=== PHASE B: распаковка архивов"
+for z in "${ARCHIVES[@]}"; do
+  if grep -qxF "$z" "$DONE" 2>/dev/null; then
+    log "skip: $z (уже распакован)"
+    continue
   fi
+
+  log "archive: $z"
+  check_space "$z"
+  fetch_archive "$z" || { log "!! не удалось скачать: $z"; exit 1; }
 
   # Если распакованное осталось от прошлого запуска — не распаковываем заново.
   # Маркер .current защищает от путаницы: папка x принадлежит конкретному архиву.
@@ -372,7 +412,17 @@ for z in "${ARCHIVES[@]}"; do
     fi
   fi
 
-  embed_metadata "$WORK/x"
+  if [ "$EMBED" -eq 1 ]; then
+    log "  встраиваю метаданные (exiftool)..."
+    harvest_tree "$WORK/x"
+    if embed_tree "$WORK/x"; then
+      # Сайдкары уже в индексе — из дерева их можно убрать.
+      [ -s "$WORK/sidecars.local" ] && tr '\n' '\0' < "$WORK/sidecars.local" | xargs -0 rm -f
+      log "  сайдкары .json убраны из дерева (метаданные внутри файлов)"
+    else
+      log "  !! exiftool вернул ошибку — JSON-сайдкары останутся и будут залиты"
+    fi
+  fi
 
   log "  заливаю в $DST ..."
   if ! rclone copy "$WORK/x" "$DST" \
@@ -486,5 +536,12 @@ log "=== PHASE 4: отчёт"
 rclone size "$DST" --fast-list || true
 log "папки верхнего уровня в $DST/Takeout:"
 rclone lsf "$DST/Takeout" --dirs-only 2>/dev/null | sed 's/^/   /' || true
+
+if [ "$EMBED" -eq 1 ]; then
+  left=$(find "$META" -name '*.json' | wc -l)
+  if [ "$left" -gt 0 ]; then
+    log "сайдкаров без своего файла: $left (остались в $META, на Диск не залиты)"
+  fi
+fi
 
 log "=== готово"
