@@ -289,7 +289,7 @@ rclone config file
 
 ```bash
 cd /root
-curl -fsSLO https://raw.githubusercontent.com/imktt/TakeToYandex/main/run.sh
+curl -fsSLO https://raw.githubusercontent.com/oqvi-ru/TakeToYandex/main/run.sh
 chmod +x run.sh
 ```
 
@@ -673,3 +673,10 @@ TakeToYandex/
 
 MIT. Делай что хочешь, но без гарантий: скрипты удаляют файлы (локальные и,
 с `--yes`, дубли на Диске) — проверяй, что запускаешь.
+
+---
+
+## Авторство
+
+Скрипты и этот README полностью созданы и загружены нейросетью
+**DeepSeek V4.1 Flash** без участия пользователя.

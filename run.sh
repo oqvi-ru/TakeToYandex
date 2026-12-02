@@ -16,7 +16,7 @@
 #
 set -uo pipefail
 
-RAW="${RAW:-https://raw.githubusercontent.com/imktt/TakeToYandex/main}"
+RAW="${RAW:-https://raw.githubusercontent.com/oqvi-ru/TakeToYandex/main}"
 DIR="${DIR:-/root}"
 WORK="${WORK:-/srv/takeout}"
 SESSION="${SESSION:-extract}"
@@ -111,4 +111,19 @@ fi
 screen -S "$SESSION" -X quit 2>/dev/null || true
 screen -wipe >/dev/null 2>&1 || true
 
-screen -S "$SESSION" bash -c "bash '$DIR/02-extract.sh'; echo; echo '=== завершено. Enter — закрыть окно'; read"
+INNER="
+clear
+printf '\033[1;36m%s\033[0m\n' '════════════════════════════════════════════════════════════'
+printf '%s\n' '  Ты внутри screen-сессии: $SESSION'
+printf '%s\n' '  Отцепиться (процесс продолжит работать): Ctrl+A, затем D'
+printf '%s\n' '  Вернуться сюда позже: screen -r $SESSION'
+printf '%s\n' '  Прокрутка истории: Ctrl+A, затем [   (выход — q)'
+printf '\033[1;36m%s\033[0m\n' '════════════════════════════════════════════════════════════'
+echo
+bash '$DIR/02-extract.sh'
+echo
+echo '=== завершено. Enter — закрыть окно'
+read
+"
+
+screen -S "$SESSION" bash -c "$INNER"
