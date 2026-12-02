@@ -281,6 +281,45 @@ rclone config file
 
 ---
 
+## Перезапуск одной командой
+
+Чтобы не повторять вручную «останови / обнови / почисти / запусти», есть `run.sh`.
+
+Первый раз скачай его:
+
+```bash
+cd /root
+curl -fsSLO https://raw.githubusercontent.com/imktt/TakeToYandex/main/run.sh
+chmod +x run.sh
+```
+
+Дальше — одна команда:
+
+```bash
+bash run.sh
+```
+
+Она сама:
+
+1. убивает старые `02-extract.sh` и его `rclone`;
+2. скачивает свежую версию `02-extract.sh` из репозитория;
+3. запускает всё в `screen` (сессия `extract`).
+
+Полезные варианты:
+
+| Команда | Что делает |
+|---|---|
+| `bash run.sh` | обновить и продолжить с места остановки |
+| `bash run.sh --reset` | **начать с нуля**: удалить `yandex:GoogleTakeout` и маркеры |
+| `bash run.sh --reset --force` | то же без вопроса-подтверждения |
+| `bash run.sh --fg` | запустить в текущем терминале, без `screen` |
+| `bash run.sh --no-update` | не скачивать обновление с GitHub |
+
+Вернуться в работающую сессию: `screen -r extract`.
+Отцепиться: `Ctrl+A`, затем `D`.
+
+---
+
 ## Запуск: скрипт 01 — копирование
 
 ```bash
@@ -622,7 +661,8 @@ ls -la /srv/takeout
 ```
 TakeToYandex/
 ├── 01-download.sh   # Google Drive → Яндекс.Диск (копирование архивов)
-├── 02-extract.sh    # распаковка архивов на Яндекс.Диске
+├── 02-extract.sh    # распаковка архивов + встраивание метаданных
+├── run.sh           # перезапуск одной командой
 ├── README.md
 └── LICENSE
 ```
