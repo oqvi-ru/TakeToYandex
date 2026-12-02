@@ -134,7 +134,8 @@ def exif_time(ts):
         return None
     if t <= 0:
         return None
-    return datetime.datetime.utcfromtimestamp(t).strftime('%Y:%m:%d %H:%M:%S')
+    return datetime.datetime.fromtimestamp(
+        t, datetime.timezone.utc).strftime('%Y:%m:%d %H:%M:%S')
 
 
 def read_json(path):
