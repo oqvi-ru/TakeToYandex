@@ -42,6 +42,8 @@ EMBED_PY="$WORK/.embed.py"
 UP_TRANSFERS="${UP_TRANSFERS:-4}"        # параллельных заливок (Яндекс не любит много)
 UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных проверок при заливке
 TPSLIMIT="${TPSLIMIT:-8}"                # лимит запросов в секунду к Яндекс.Диску
+DL_STREAMS="${DL_STREAMS:-4}"            # потоков на скачивание одного большого файла
+DL_CUTOFF="${DL_CUTOFF:-64M}"            # с какого размера включать многопоточность
 
 EMBED="${EMBED:-1}"                      # 1 — встраивать метаданные в файлы
 LOOSE_MODE="${LOOSE_MODE:-move}"         # move — перенести .MOV/.wav, copy — скопировать
@@ -326,7 +328,10 @@ fetch_archive() {
     return 0
   fi
   rm -f "$WORK/$z"
+  # Один поток с Яндекса часто даёт ~0.7 МБ/с, четыре — ~4 МБ/с.
   rclone copy "$SRC/$z" "$WORK" \
+    --multi-thread-streams "$DL_STREAMS" \
+    --multi-thread-cutoff "$DL_CUTOFF" \
     --retries 20 --low-level-retries 50 \
     --stats 15s --stats-one-line
 }
