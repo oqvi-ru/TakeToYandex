@@ -1,0 +1,14 @@
+# логи и локальное состояние
+*.log
+.takeout-done
+.takeout-loose
+md5.txt
+dedupe.txt
+
+# системный мусор
+.DS_Store
+Thumbs.db
+
+# секреты — никогда
+rclone.conf
+*.token
