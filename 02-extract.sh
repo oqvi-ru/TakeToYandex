@@ -365,14 +365,43 @@ if [ "$EMBED" -eq 1 ] && [ "$SKIP_HARVEST" -eq 0 ]; then
     log "harvest: $z"
     fetch_archive "$z" || { log "!! не удалось скачать: $z"; exit 1; }
 
-    if ! 7z x -y -bso0 -bsp0 -o"$META" "$WORK/$z" '*.json' >/dev/null 2>&1; then
-      rc=$?
-      if [ "${rc:-1}" -gt 1 ]; then
-        log "!! не удалось извлечь JSON из $z (код $rc)"
-        exit 1
-      fi
+    list="$WORK/7z-list.log"
+    exlog="$WORK/7z-extract.log"
+
+    # Сначала смотрим, есть ли в архиве JSON вообще. Это читает только
+    # оглавление архива и сразу показывает, если 7z не понимает формат.
+    7z l -slt "$WORK/$z" >"$list" 2>&1
+    lrc=$?
+    if [ "$lrc" -gt 1 ]; then
+      log "!! не удалось прочитать архив $z (код $lrc)"
+      tail -20 "$list" | sed 's/^/   /'
+      exit 1
     fi
 
+    json_count=$(grep -c 'Path = .*\.json$' "$list" || true)
+    json_count=${json_count:-0}
+
+    if [ "$json_count" -gt 0 ]; then
+      7z x -y -r -o"$META" "$WORK/$z" '*.json' >"$exlog" 2>&1
+      rc=$?
+      if [ "$rc" -gt 1 ]; then
+        log "!! не удалось извлечь JSON из $z (код $rc)"
+        tail -20 "$exlog" | sed 's/^/   /'
+        exit 1
+      fi
+      extracted=$(grep -c '^Extracting' "$exlog" || true)
+      extracted=${extracted:-0}
+      log "  JSON в архиве: $json_count, извлечено: $extracted"
+      if [ "$extracted" -eq 0 ]; then
+        log "!! 7z не извлёк ни одного JSON из $z"
+        tail -20 "$exlog" | sed 's/^/   /'
+        exit 1
+      fi
+    else
+      log "  JSON в архиве нет"
+    fi
+
+    rm -f "$list" "$exlog"
     echo "$z" >> "$HARVESTED"
     rm -f "$WORK/$z"
   done
