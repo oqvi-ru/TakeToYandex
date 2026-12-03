@@ -206,7 +206,7 @@ case "$ACTION" in
   4) SCRIPT="03-direct.sh";   ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
 esac
 
-CMD="bash $(printf '%q' "$DIR/$SCRIPT")"
+CMD="$(printf '%q' "$DIR/$SCRIPT")"
 for a in ${ARGS[@]+"${ARGS[@]}"}; do
   CMD+=" $(printf '%q' "$a")"
 done
