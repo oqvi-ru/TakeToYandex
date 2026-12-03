@@ -367,6 +367,7 @@ if [ "$EMBED" -eq 1 ] && [ "$SKIP_HARVEST" -eq 0 ]; then
 
     list="$WORK/7z-list.log"
     exlog="$WORK/7z-extract.log"
+    tmp="$WORK/harvest"
 
     # Сначала смотрим, есть ли в архиве JSON вообще. Это читает только
     # оглавление архива и сразу показывает, если 7z не понимает формат.
@@ -382,21 +383,27 @@ if [ "$EMBED" -eq 1 ] && [ "$SKIP_HARVEST" -eq 0 ]; then
     json_count=${json_count:-0}
 
     if [ "$json_count" -gt 0 ]; then
-      7z x -y -r -o"$META" "$WORK/$z" '*.json' >"$exlog" 2>&1
+      # Извлекаем во временную папку, чтобы точно посчитать результат,
+      # а уже потом сливаем в общий индекс. Так не перезаписываем чужие
+      # файлы и видим, если 7z ничего не достал.
+      rm -rf "$tmp"
+      mkdir -p "$tmp"
+      7z x -y -r -o"$tmp" "$WORK/$z" '*.json' >"$exlog" 2>&1
       rc=$?
       if [ "$rc" -gt 1 ]; then
         log "!! не удалось извлечь JSON из $z (код $rc)"
         tail -20 "$exlog" | sed 's/^/   /'
         exit 1
       fi
-      extracted=$(grep -c '^Extracting' "$exlog" || true)
-      extracted=${extracted:-0}
+      extracted=$(find "$tmp" -type f -name '*.json' | wc -l)
       log "  JSON в архиве: $json_count, извлечено: $extracted"
       if [ "$extracted" -eq 0 ]; then
         log "!! 7z не извлёк ни одного JSON из $z"
         tail -20 "$exlog" | sed 's/^/   /'
         exit 1
       fi
+      cp -a "$tmp/." "$META/"
+      rm -rf "$tmp"
     else
       log "  JSON в архиве нет"
     fi
