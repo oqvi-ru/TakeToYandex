@@ -38,6 +38,7 @@ HARVESTED="${HARVESTED:-$HOME/.takeout-harvested}"  # список обрабо�
 LOOSE="${LOOSE:-$HOME/.takeout-loose}"   # список перенесённых одиночных файлов
 LOCK="${LOCK:-/tmp/takeout-extract.lock}"
 EMBED_PY="$WORK/.embed.py"
+EXTRACT_LONG_PY="$WORK/.extract_long.py"
 
 UP_TRANSFERS="${UP_TRANSFERS:-4}"        # параллельных заливок (Яндекс не любит много)
 UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных проверок при заливке
@@ -292,6 +293,97 @@ else:
 PY
 fi
 
+# ---------- помощник: слишком длинные имена ----------
+# ext4 не даёт создать компонент пути длиннее 255 байт. Google Takeout
+# иногда кладёт в архив mp3 с названием на 300+ байт. 7z на таком файле
+# падает с кодом 2, хотя остальные файлы извлекает. Этот помощник
+# достаёт только такие файлы и укорачивает имя, сохраняя расширение.
+cat > "$EXTRACT_LONG_PY" <<'PY'
+import os
+import shutil
+import sys
+import time
+import zipfile
+
+arch, root, meta, mapout = sys.argv[1:5]
+LIMIT = 240
+
+
+def fit(name):
+    base, ext = os.path.splitext(name)
+    ext_b = ext.encode('utf-8')
+    limit = LIMIT - len(ext_b)
+    if limit < 20:
+        limit = 20
+    b = base.encode('utf-8')
+    if len(b) > limit:
+        b = b[:limit]
+        while b:
+            try:
+                b.decode('utf-8')
+                break
+            except UnicodeDecodeError:
+                b = b[:-1]
+        base = b.decode('utf-8', 'ignore')
+    return base + ext
+
+
+def unique(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        cand = '%s-%d%s' % (base, i, ext)
+        if not os.path.exists(cand):
+            return cand
+        i += 1
+
+
+n = 0
+errors = 0
+with zipfile.ZipFile(arch) as z:
+    for info in z.infolist():
+        if info.is_dir():
+            continue
+        rel = info.filename.replace('\\', '/')
+        parts = rel.split('/')
+        if len(parts[-1].encode('utf-8')) <= 255:
+            continue
+        if os.path.exists(os.path.join(root, rel)):
+            continue
+        try:
+            new_name = fit(parts[-1])
+            dst = unique(os.path.join(root, *parts[:-1], new_name))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with z.open(info) as src, open(dst, 'wb') as out:
+                shutil.copyfileobj(src, out)
+            try:
+                ts = time.mktime(info.date_time + (0, 0, -1))
+                os.utime(dst, (ts, ts))
+            except Exception:
+                pass
+            new_rel = os.path.relpath(dst, root)
+            with open(mapout, 'a', encoding='utf-8') as f:
+                f.write(rel + '\t' + new_rel + '\n')
+            # Если у файла был сайдкар, кладём его копию под новым именем,
+            # чтобы встраивание метаданных всё равно его нашло.
+            for suf in ('.json', '.supplemental-metadata.json'):
+                src_side = os.path.join(meta, rel + suf)
+                dst_side = os.path.join(meta, new_rel + suf)
+                if os.path.isfile(src_side) and not os.path.exists(dst_side):
+                    os.makedirs(os.path.dirname(dst_side), exist_ok=True)
+                    shutil.copy2(src_side, dst_side)
+            n += 1
+        except Exception as e:
+            print('  !! длинное имя не извлеклось: %s: %s' % (rel, e))
+            errors += 1
+
+print('  длинных имён извлечено: %d' % n)
+if errors:
+    sys.exit(1)
+PY
+
 # Убирает сайдкары из дерева, предварительно сохранив их в индекс.
 harvest_tree() {
   python3 "$EMBED_PY" harvest "$1" "$META" "$WORK/sidecars.local"
@@ -442,8 +534,37 @@ for z in "${ARCHIVES[@]}"; do
     log "  распаковка..."
     case "${z,,}" in
       *.zip)
-        7z x -y -bso0 -bsp0 -o"$WORK/x" "$WORK/$z" >/dev/null 2>&1
+        rm -f "$WORK/renamed.tsv"
+        xlog="$WORK/7z-x.log"
+        7z x -y -bso0 -bsp0 -o"$WORK/x" "$WORK/$z" >"$xlog" 2>&1
         rc=$?
+        if [ "${rc:-1}" -gt 1 ] && grep -q 'File name too long' "$xlog"; then
+          log "  !! слишком длинные имена — извлекаю с укороченными"
+          if ! command -v python3 >/dev/null 2>&1; then
+            log "!! python3 не установлен, не могу обойти длинное имя"
+            tail -20 "$xlog" | sed 's/^/   /'
+            rm -rf "$WORK/x" "$WORK/.current"
+            exit 1
+          fi
+          if ! python3 "$EXTRACT_LONG_PY" "$WORK/$z" "$WORK/x" "$META" "$WORK/renamed.tsv"; then
+            log "!! не удалось извлечь длинные имена"
+            tail -20 "$xlog" | sed 's/^/   /'
+            rm -rf "$WORK/x" "$WORK/.current"
+            exit 1
+          fi
+          if [ -s "$WORK/renamed.tsv" ]; then
+            cat "$WORK/renamed.tsv" >> "$HOME/takeout-renamed.tsv"
+            log "  переименовано: $(wc -l < "$WORK/renamed.tsv") (см. ~/takeout-renamed.tsv)"
+          fi
+          other=$(grep '^ERROR:' "$xlog" | grep -v 'File name too long' || true)
+          if [ -n "$other" ]; then
+            log "!! в архиве есть другие ошибки распаковки:"
+            printf '%s\n' "$other" | head -20 | sed 's/^/   /'
+            rm -rf "$WORK/x" "$WORK/.current"
+            exit 1
+          fi
+          rc=1
+        fi
         ;;
       *)
         tar -xzf "$WORK/$z" -C "$WORK/x"
@@ -496,6 +617,7 @@ for z in "${ARCHIVES[@]}"; do
   echo "$z" >> "$DONE"
   log "ok: $z"
   rm -rf "$WORK/x" "$WORK/$z" "$WORK/.current"
+  rm -f "$WORK/7z-x.log" "$WORK/renamed.tsv"
 done
 
 # ---------- PHASE 2: одиночные файлы ----------
