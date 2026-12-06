@@ -161,8 +161,7 @@ SRC=gdrive-rw:Takeout bash 04-clean-gdrive.sh --yes
 rclone config file
 ```
 
-Обычно `~/.config/rclone/rclone.conf`. Там хранятся токены — **не выкладывай
-этот файл в git и не пересылай никому**.
+Обычно `~/.config/rclone/rclone.conf`. Там хранятся токены — **не передавайте этот файл**
 
 ---
 
