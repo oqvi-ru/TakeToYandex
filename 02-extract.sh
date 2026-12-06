@@ -439,7 +439,6 @@ for z in "${ARCHIVES[@]}"; do
   else
     rm -rf "$WORK/x"
     mkdir -p "$WORK/x"
-    printf '%s\n' "$z" > "$WORK/.current"
     log "  распаковка..."
     case "${z,,}" in
       *.zip)
@@ -456,12 +455,17 @@ for z in "${ARCHIVES[@]}"; do
     if [ "${rc:-1}" -gt 1 ]; then
       log "!! ошибка распаковки (код $rc): $z"
       log "   архив оставлен в $WORK/$z для разбора"
+      rm -rf "$WORK/x" "$WORK/.current"
       exit 1
     fi
     if [ -z "$(find "$WORK/x" -mindepth 1 -print -quit 2>/dev/null)" ]; then
       log "!! архив распаковался в пустоту: $z"
+      rm -rf "$WORK/x" "$WORK/.current"
       exit 1
     fi
+    # Пишем .current только после успешной распаковки. Иначе при сбое
+    # повторный запуск решил бы, что x/ уже готов, и залил бы обрывок.
+    printf '%s\n' "$z" > "$WORK/.current"
   fi
 
   if [ "$EMBED" -eq 1 ]; then
