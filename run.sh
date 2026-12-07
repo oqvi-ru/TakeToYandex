@@ -28,6 +28,7 @@ WORK="${WORK:-/srv/takeout}"
 SESSION="${SESSION:-takeout}"
 
 SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh)
+PYFILES=(embed.py extract_long.py)
 
 ACTION=""
 FG=0
@@ -161,15 +162,31 @@ fi
 # ---------- обновление скриптов ----------
 if [ "$UPDATE" -eq 1 ]; then
   say "обновляю скрипты из репозитория"
-  for s in "${SCRIPTS[@]}"; do
+  for s in "${SCRIPTS[@]}" "${PYFILES[@]}"; do
     if curl -fsSL "$RAW/$s" -o "$DIR/$s" 2>/dev/null; then
-      chmod +x "$DIR/$s" 2>/dev/null || true
-      if bash -n "$DIR/$s" 2>/dev/null; then
-        echo "  ok: $s"
-      else
-        echo "  !! битый синтаксис: $s — останавливаюсь"
-        exit 1
-      fi
+      case "$s" in
+        *.sh)
+          chmod +x "$DIR/$s" 2>/dev/null || true
+          if bash -n "$DIR/$s" 2>/dev/null; then
+            echo "  ok: $s"
+          else
+            echo "  !! битый синтаксис: $s — останавливаюсь"
+            exit 1
+          fi
+          ;;
+        *.py)
+          if command -v python3 >/dev/null 2>&1; then
+            if python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$DIR/$s" 2>/dev/null; then
+              echo "  ok: $s"
+            else
+              echo "  !! битый синтаксис: $s — останавливаюсь"
+              exit 1
+            fi
+          else
+            echo "  ok: $s (python3 нет, проверка пропущена)"
+          fi
+          ;;
+      esac
     else
       echo "  !! не скачался $s (нет сети?) — использую локальный"
     fi
@@ -178,7 +195,7 @@ else
   say "обновление пропущено (--no-update)"
 fi
 
-for s in "${SCRIPTS[@]}"; do
+for s in "${SCRIPTS[@]}" "${PYFILES[@]}"; do
   if [ ! -f "$DIR/$s" ]; then
     echo "!! нет $DIR/$s — скачай скрипты из $REPO" >&2
     exit 1
