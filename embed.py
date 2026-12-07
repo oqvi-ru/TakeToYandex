@@ -30,13 +30,25 @@ def read_json(path):
         return None
 
 
-def is_sidecar(path, data):
-    if path.endswith('.supplemental-metadata.json'):
+def is_sidecar(path):
+    """Сайдкар — JSON, названный как медиафайл.
+
+    Google использует два варианта имени:
+      <медиа>.json
+      <медиа>.supplemental-metadata.json
+
+    Проверяем только имя. Содержимое может быть битым или непривычным,
+    но это всё равно сайдкар: его место в индексе, а не на Яндекс.Диске.
+    Пользовательские JSON (например, metadata.json из NotebookLM) под
+    это правило не попадают и остаются в дереве.
+    """
+    low = path.lower()
+    if low.endswith('.supplemental-metadata.json'):
         return True
-    if not isinstance(data, dict):
+    if not low.endswith('.json'):
         return False
-    return (('photoTakenTime' in data or 'creationTime' in data)
-            and ('title' in data or 'url' in data))
+    ext = os.path.splitext(path[:-5])[1].lower()
+    return ext in IMAGE_EXT or ext in VIDEO_EXT
 
 
 def harvest():
@@ -49,8 +61,7 @@ def harvest():
             if not name.lower().endswith('.json'):
                 continue
             p = os.path.join(dirpath, name)
-            data = read_json(p)
-            if not is_sidecar(p, data):
+            if not is_sidecar(p):
                 continue
             rel = os.path.relpath(p, root)
             dst = os.path.join(meta, rel)
