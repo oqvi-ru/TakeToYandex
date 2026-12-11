@@ -69,7 +69,9 @@ bash run.sh 4      # прямой режим без копии архивов
 
 - Linux-сервер (Ubuntu/Debian), SSH.
 - ~25 ГБ свободного места (2.5× от самого большого архива).
-- `rclone`, `7z`, `jq`, `screen`, `exiftool`, `python3`.
+- `rclone` **1.68 или новее** (в старых версиях нет `--yandex-spoof-ua`, и
+  Яндекс режет скорость заливки до ~0.2 МБ/с), `7z`, `jq`, `screen`,
+  `exiftool`, `python3`.
 - Настроенные remote'ы `gdrive` (Google) и `yandex` (Яндекс.Диск).
 - Готовый экспорт Takeout в Google Диске.
 

@@ -6,19 +6,50 @@ Ubuntu / Debian:
 
 ```bash
 sudo apt update
-sudo apt install -y rclone p7zip-full jq screen libimage-exiftool-perl python3
+sudo apt install -y p7zip-full jq screen libimage-exiftool-perl python3 curl unzip
 ```
 
 Fedora / RHEL:
 
 ```bash
-sudo dnf install -y rclone p7zip jq screen perl-Image-ExifTool python3
+sudo dnf install -y p7zip jq screen perl-Image-ExifTool python3 curl unzip
+```
+
+### rclone — отдельно и свежий
+
+**Не ставь rclone из пакетов дистрибутива.** В Ubuntu 24.04 пакет `rclone` — это
+версия 1.60.1 (2022 год), в которой ещё нет `--yandex-spoof-ua`. Без этой опции
+Яндекс считает клиента «неофициальным» и режет скорость загрузки до
+~0.2–0.3 МБ/с. Нужна версия **1.68 или новее**.
+
+```bash
+curl https://rclone.org/install.sh | sudo bash
+```
+
+Или вручную, тем же результатом:
+
+```bash
+cd /tmp
+curl -fsSLO https://downloads.rclone.org/rclone-current-linux-amd64.zip
+unzip -oq rclone-current-linux-amd64.zip
+sudo install -m 755 rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+rm -rf /tmp/rclone-*-linux-amd64*
+```
+
+Если старый rclone уже стоял из `apt`, убери пакет, чтобы `PATH` не находил его
+раньше нового:
+
+```bash
+sudo apt remove -y rclone
+hash -r
+which rclone    # ожидаем /usr/local/bin/rclone
 ```
 
 Проверка:
 
 ```bash
-rclone version | head -1
+rclone version | head -1                              # 1.68+
+rclone help backend yandex 2>&1 | grep -c spoof       # 1
 7z i | head -1
 jq --version
 screen --version
