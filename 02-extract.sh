@@ -26,6 +26,8 @@
 # Скрипт можно прерывать и запускать заново: проход A продолжается с места
 # остановки, проход B пропускает уже обработанные архивы.
 #
+# Рядом должны лежать embed.py и extract_long.py — их скачивает run.sh.
+#
 set -uo pipefail
 
 SRC="${SRC:-yandex:Takeout}"             # где лежат архивы
@@ -37,8 +39,9 @@ DONE="${DONE:-$HOME/.takeout-done}"      # список распакованны
 HARVESTED="${HARVESTED:-$HOME/.takeout-harvested}"  # список обработанных в проходе A
 LOOSE="${LOOSE:-$HOME/.takeout-loose}"   # список перенесённых одиночных файлов
 LOCK="${LOCK:-/tmp/takeout-extract.lock}"
-EMBED_PY="$WORK/.embed.py"
-EXTRACT_LONG_PY="$WORK/.extract_long.py"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+EMBED_PY="$SCRIPT_DIR/embed.py"
+EXTRACT_LONG_PY="$SCRIPT_DIR/extract_long.py"
 
 UP_TRANSFERS="${UP_TRANSFERS:-4}"        # параллельных заливок (Яндекс не любит много)
 UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных проверок при заливке
@@ -113,7 +116,12 @@ command -v jq     >/dev/null 2>&1 || die "jq не установлен: apt inst
 rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
   || die "нет remote 'yandex' в конфиге rclone (см. README)"
 
+[ -f "$EXTRACT_LONG_PY" ] \
+  || die "нет $EXTRACT_LONG_PY (скачай embed.py и extract_long.py из репозитория)"
+
 if [ "$EMBED" -eq 1 ]; then
+  [ -f "$EMBED_PY" ] \
+    || die "нет $EMBED_PY (скачай embed.py и extract_long.py из репозитория)"
   command -v exiftool >/dev/null 2>&1 \
     || die "exiftool не установлен: apt install libimage-exiftool-perl (или запусти с --no-embed)"
   command -v python3 >/dev/null 2>&1 \
@@ -126,263 +134,7 @@ touch "$DONE" "$HARVESTED" "$LOOSE"
 log "свободное место в $WORK:"
 df -h "$WORK" | tail -1
 
-# ---------- помощник: сайдкары и встраивание ----------
-if [ "$EMBED" -eq 1 ]; then
-  cat > "$EMBED_PY" <<'PY'
-import datetime
-import json
-import os
-import shutil
-import sys
 
-mode, root, meta = sys.argv[1], sys.argv[2], sys.argv[3]
-
-IMAGE_EXT = {'.jpg', '.jpeg', '.heic', '.heif', '.png', '.tif', '.tiff',
-             '.dng', '.webp', '.gif'}
-VIDEO_EXT = {'.mp4', '.mov', '.m4v', '.3gp', '.avi', '.mkv', '.webm'}
-
-
-def read_json(path):
-    try:
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            return json.load(f)
-    except Exception:
-        return None
-
-
-def is_sidecar(path, data):
-    if path.endswith('.supplemental-metadata.json'):
-        return True
-    if not isinstance(data, dict):
-        return False
-    return (('photoTakenTime' in data or 'creationTime' in data)
-            and ('title' in data or 'url' in data))
-
-
-def harvest():
-    """Копирует сайдкары из распакованного дерева в общий индекс."""
-    listed = sys.argv[4]
-    n = 0
-    out = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            if not name.lower().endswith('.json'):
-                continue
-            p = os.path.join(dirpath, name)
-            data = read_json(p)
-            if not is_sidecar(p, data):
-                continue
-            rel = os.path.relpath(p, root)
-            dst = os.path.join(meta, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if not os.path.exists(dst):
-                shutil.copy2(p, dst)
-            out.append(p)
-            n += 1
-    with open(listed, 'w', encoding='utf-8') as f:
-        for p in out:
-            f.write(p + '\n')
-    print('  сайдкаров найдено: %d' % n)
-
-
-def exif_time(ts):
-    try:
-        t = float(ts)
-    except (TypeError, ValueError):
-        return None
-    if t <= 0:
-        return None
-    return datetime.datetime.fromtimestamp(
-        t, datetime.timezone.utc).strftime('%Y:%m:%d %H:%M:%S')
-
-
-def embed():
-    """Собирает задания для exiftool по индексу сайдкаров."""
-    args_out = sys.argv[4]
-    args = []
-    embedded = 0
-
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            if name.lower().endswith('.json'):
-                continue
-            media = os.path.join(dirpath, name)
-            ext = os.path.splitext(name)[1].lower()
-            is_image = ext in IMAGE_EXT
-            is_video = ext in VIDEO_EXT
-            if not (is_image or is_video):
-                continue
-
-            rel = os.path.relpath(media, root)
-            side = None
-            for cand in (rel + '.json', rel + '.supplemental-metadata.json'):
-                p = os.path.join(meta, cand)
-                if os.path.isfile(p):
-                    side = p
-                    break
-            if not side:
-                continue
-
-            data = read_json(side)
-            if not isinstance(data, dict):
-                continue
-
-            ts = None
-            for key in ('photoTakenTime', 'creationTime', 'takenTime'):
-                v = data.get(key)
-                if isinstance(v, dict) and v.get('timestamp'):
-                    ts = v['timestamp']
-                    break
-
-            if ts:
-                try:
-                    t = float(ts)
-                    os.utime(media, (t, t))
-                except Exception:
-                    pass
-
-            lines = []
-            stamp = exif_time(ts)
-            if stamp:
-                if is_image:
-                    lines.append('-DateTimeOriginal=' + stamp)
-                lines.append('-CreateDate=' + stamp)
-                lines.append('-ModifyDate=' + stamp)
-
-            if is_image:
-                geo = data.get('geoDataExif') or data.get('geoData')
-                if isinstance(geo, dict):
-                    try:
-                        lat = float(geo.get('latitude') or 0)
-                        lon = float(geo.get('longitude') or 0)
-                    except (TypeError, ValueError):
-                        lat = lon = 0.0
-                    if abs(lat) > 0.0001 or abs(lon) > 0.0001:
-                        lines.append('-GPSLatitude=%.8f' % abs(lat))
-                        lines.append('-GPSLatitudeRef=' + ('N' if lat >= 0 else 'S'))
-                        lines.append('-GPSLongitude=%.8f' % abs(lon))
-                        lines.append('-GPSLongitudeRef=' + ('E' if lon >= 0 else 'W'))
-
-                desc = data.get('description')
-                if isinstance(desc, str) and desc.strip():
-                    one = ' '.join(desc.split())
-                    lines.append('-ImageDescription=' + one)
-                    lines.append('-XMP:Description=' + one)
-
-            if not lines:
-                continue
-
-            args.append(media)
-            args.extend(lines)
-            args.append('-execute')
-            embedded += 1
-
-    with open(args_out, 'w', encoding='utf-8') as f:
-        if args:
-            f.write('\n'.join(args) + '\n')
-
-    print('  метаданные: файлов %d' % embedded)
-
-
-if mode == 'harvest':
-    harvest()
-elif mode == 'embed':
-    embed()
-else:
-    sys.exit('неизвестный режим: ' + mode)
-PY
-fi
-
-# ---------- помощник: слишком длинные имена ----------
-# ext4 не даёт создать компонент пути длиннее 255 байт. Google Takeout
-# иногда кладёт в архив mp3 с названием на 300+ байт. 7z на таком файле
-# падает с кодом 2, хотя остальные файлы извлекает. Этот помощник
-# достаёт только такие файлы и укорачивает имя, сохраняя расширение.
-cat > "$EXTRACT_LONG_PY" <<'PY'
-import os
-import shutil
-import sys
-import time
-import zipfile
-
-arch, root, meta, mapout = sys.argv[1:5]
-LIMIT = 240
-
-
-def fit(name):
-    base, ext = os.path.splitext(name)
-    ext_b = ext.encode('utf-8')
-    limit = LIMIT - len(ext_b)
-    if limit < 20:
-        limit = 20
-    b = base.encode('utf-8')
-    if len(b) > limit:
-        b = b[:limit]
-        while b:
-            try:
-                b.decode('utf-8')
-                break
-            except UnicodeDecodeError:
-                b = b[:-1]
-        base = b.decode('utf-8', 'ignore')
-    return base + ext
-
-
-def unique(path):
-    if not os.path.exists(path):
-        return path
-    base, ext = os.path.splitext(path)
-    i = 1
-    while True:
-        cand = '%s-%d%s' % (base, i, ext)
-        if not os.path.exists(cand):
-            return cand
-        i += 1
-
-
-n = 0
-errors = 0
-with zipfile.ZipFile(arch) as z:
-    for info in z.infolist():
-        if info.is_dir():
-            continue
-        rel = info.filename.replace('\\', '/')
-        parts = rel.split('/')
-        if len(parts[-1].encode('utf-8')) <= 255:
-            continue
-        if os.path.exists(os.path.join(root, rel)):
-            continue
-        try:
-            new_name = fit(parts[-1])
-            dst = unique(os.path.join(root, *parts[:-1], new_name))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with z.open(info) as src, open(dst, 'wb') as out:
-                shutil.copyfileobj(src, out)
-            try:
-                ts = time.mktime(info.date_time + (0, 0, -1))
-                os.utime(dst, (ts, ts))
-            except Exception:
-                pass
-            new_rel = os.path.relpath(dst, root)
-            with open(mapout, 'a', encoding='utf-8') as f:
-                f.write(rel + '\t' + new_rel + '\n')
-            # Если у файла был сайдкар, кладём его копию под новым именем,
-            # чтобы встраивание метаданных всё равно его нашло.
-            for suf in ('.json', '.supplemental-metadata.json'):
-                src_side = os.path.join(meta, rel + suf)
-                dst_side = os.path.join(meta, new_rel + suf)
-                if os.path.isfile(src_side) and not os.path.exists(dst_side):
-                    os.makedirs(os.path.dirname(dst_side), exist_ok=True)
-                    shutil.copy2(src_side, dst_side)
-            n += 1
-        except Exception as e:
-            print('  !! длинное имя не извлеклось: %s: %s' % (rel, e))
-            errors += 1
-
-print('  длинных имён извлечено: %d' % n)
-if errors:
-    sys.exit(1)
-PY
 
 # Убирает сайдкары из дерева, предварительно сохранив их в индекс.
 harvest_tree() {
@@ -611,6 +363,14 @@ for z in "${ARCHIVES[@]}"; do
     log "!! не удалось залить: $z (возможно, лимит запросов Яндекса — 429)"
     log "   архив оставлен в $WORK/$z, распакованное — в $WORK/x"
     log "   просто запусти скрипт ещё раз: загруженное пропустится"
+    exit 1
+  fi
+
+  log "  проверяю размеры в приёмнике..."
+  if ! rclone check "$WORK/x" "$DST" --size-only --one-way 2>&1 | tee -a "$LOG"; then
+    log "!! проверка не прошла: в приёмнике не хватает файлов или размеры не совпали"
+    log "   архив оставлен в $WORK/$z, распакованное — в $WORK/x"
+    log "   запусти скрипт ещё раз: уже залитые файлы пропустятся"
     exit 1
   fi
 
