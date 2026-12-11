@@ -28,7 +28,7 @@ WORK="${WORK:-/srv/takeout}"
 SESSION="${SESSION:-takeout}"
 
 SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh)
-PYFILES=(embed.py extract_long.py)
+PYFILES=(embed.py extract_long.py clean_sidecars.py)
 
 ACTION=""
 FG=0
