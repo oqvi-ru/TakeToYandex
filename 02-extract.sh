@@ -366,6 +366,14 @@ for z in "${ARCHIVES[@]}"; do
     exit 1
   fi
 
+  log "  проверяю размеры в приёмнике..."
+  if ! rclone check "$WORK/x" "$DST" --size-only --one-way 2>&1 | tee -a "$LOG"; then
+    log "!! проверка не прошла: в приёмнике не хватает файлов или размеры не совпали"
+    log "   архив оставлен в $WORK/$z, распакованное — в $WORK/x"
+    log "   запусти скрипт ещё раз: уже залитые файлы пропустятся"
+    exit 1
+  fi
+
   echo "$z" >> "$DONE"
   log "ok: $z"
   rm -rf "$WORK/x" "$WORK/$z" "$WORK/.current"
