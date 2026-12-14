@@ -10,6 +10,7 @@
 #   bash run.sh 0            # выход
 #
 # Модификаторы:
+#   PARALLEL=N      обрабатывать N архивов одновременно (1–4, по умолчанию 1)
 #   --fg            запустить в текущем терминале, без screen
 #   --reset         перед действием 2/4 удалить yandex:GoogleTakeout и маркеры
 #   --force         не спрашивать подтверждения при --reset
@@ -48,7 +49,7 @@ ACTION_NAMES=(
 )
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR==1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "$0"
 }
 
 ORIG_ARGS=("$@")
@@ -258,9 +259,41 @@ if [ "$RESET" -eq 1 ]; then
   say "чищу приёмник и состояние"
   rclone purge yandex:GoogleTakeout 2>/dev/null || true
   rm -f "$HOME/.takeout-done" "$HOME/.takeout-harvested" "$HOME/.takeout-loose"
-  rm -rf "$WORK/x" "$WORK/.current"
+  rm -rf "$WORK/x" "$WORK/.current" "$WORK"/p[0-9]*
   echo "готово"
 fi
+
+# ---------- сколько архивов одновременно ----------
+# По умолчанию — по одному, как было с самого начала. Параллельность
+# включается только осознанно: ответом на вопрос ниже или PARALLEL=2..4
+# в окружении. Действия 2 и 4 качают и распаковывают архивы, поэтому
+# спрашиваем только про них. Действие 3 ничего не распаковывает.
+case "$ACTION" in
+  2|4)
+    if [ -z "${PARALLEL:-}" ] && [ -t 0 ]; then
+      echo
+      echo "Архивы можно обрабатывать по одному (как раньше) или параллельно."
+      echo "Параллельно быстрее, но нужно больше места на диске и больше"
+      echo "одновременных заливок на Яндекс."
+      printf 'Сколько архивов одновременно? [1] '
+      read -r n
+      PARALLEL="${n:-1}"
+    fi
+    case "${PARALLEL:-1}" in
+      1) PARALLEL=1 ;;
+      2) PARALLEL=2 ;;
+      3) PARALLEL=3 ;;
+      4) PARALLEL=4 ;;
+      *) echo "  не понял «${PARALLEL}» — беру 1 (по одному)"; PARALLEL=1 ;;
+    esac
+    export PARALLEL
+    if [ "$PARALLEL" -gt 1 ]; then
+      say "архивов одновременно: $PARALLEL"
+    else
+      say "архивы по одному (как раньше)"
+    fi
+    ;;
+esac
 
 # ---------- что запускаем ----------
 case "$ACTION" in
