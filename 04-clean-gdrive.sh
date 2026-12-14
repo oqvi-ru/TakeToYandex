@@ -6,10 +6,15 @@
 # (или что содержимое уже распаковано и залито). Скрипт ничего не делает
 # без явного подтверждения.
 #
+# Перед удалением скрипт сверяет содержимое с журналом переноса:
+#   ~/.takeout-done   — архивы, которые уже распакованы и залиты
+#   ~/.takeout-loose  — одиночные .MOV/.wav, которые уже скопированы
+# Если хоть один архив или файл не отмечен, удаление запрещается.
+#
 # Использование:
-#   bash 04-clean-gdrive.sh              # показать размер и спросить подтверждение
+#   bash 04-clean-gdrive.sh              # сверка, размер, подтверждение словом УДАЛИТЬ
 #   bash 04-clean-gdrive.sh --dry-run    # только показать, ничего не удалять
-#   bash 04-clean-gdrive.sh --yes        # удалить без вопроса (для автоматизации)
+#   bash 04-clean-gdrive.sh --yes        # без вопроса (для автоматизации, осознанно)
 #
 # Важно: remote 'gdrive' обычно настроен read-only (scope drive.readonly).
 # Для удаления нужен remote с полным доступом. Пример:
@@ -24,12 +29,14 @@ set -uo pipefail
 
 SRC="${SRC:-gdrive:Takeout}"
 LOG="${LOG:-$HOME/takeout-clean.log}"
+DONE="${DONE:-$HOME/.takeout-done}"      # архивы, уже распакованные и залитые
+LOOSE="${LOOSE:-$HOME/.takeout-loose}"   # одиночные .MOV/.wav, уже скопированные
 
 YES=0
 DRY=0
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR==1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "$0"
 }
 
 for a in "$@"; do
@@ -77,21 +84,79 @@ else
   rclone size "$SRC" --fast-list || true
 fi
 
+# ---------- сверка с журналом переноса ----------
+# Удаление необратимо: в Google лежат оригиналы. Поэтому сначала сверяем
+# список с тем, что скрипт уже обработал. Ошибка тут стоит дороже, чем
+# лишний запуск действия 2/4/5.
+log "=== сверка с журналом переноса"
+
+[ -f "$DONE" ]  || die "нет $DONE — ни один архив ещё не обработан, удалять нечего"
+[ -f "$LOOSE" ] || : > "$LOOSE"
+
+archives=$(rclone lsf "$SRC" --files-only 2>/dev/null | grep -Ei '\.(zip|tgz|tar\.gz)$' | sort)
+loose=$(rclone lsf "$SRC" --files-only 2>/dev/null | grep -Ei '\.(mov|wav)$' | sort)
+
+total=0
+[ -n "$archives" ] && total=$(printf '%s\n' "$archives" | wc -l | tr -d ' ')
+
+missing=$(printf '%s\n' "$archives" | grep -vxF -f "$DONE" 2>/dev/null || true)
+missing_loose=$(printf '%s\n' "$loose" | grep -vxF -f "$LOOSE" 2>/dev/null || true)
+
+if [ -n "$missing" ]; then
+  n=$(printf '%s\n' "$missing" | wc -l | tr -d ' ')
+  log "!! перенесено не всё: $n из $total архивов нет в $DONE"
+  printf '%s\n' "$missing" | head -10 | sed 's/^/   - /'
+  [ "$n" -gt 10 ] && log "   ... и ещё $((n - 10))"
+  log "   удаление запрещено: сначала доделай действия 2/4/5"
+  exit 1
+fi
+if [ -n "$missing_loose" ]; then
+  n=$(printf '%s\n' "$missing_loose" | wc -l | tr -d ' ')
+  log "!! одиночные файлы не скопированы: $n"
+  printf '%s\n' "$missing_loose" | head -10 | sed 's/^/   - /'
+  log "   удаление запрещено: сначала доделай действие 2/4/5"
+  exit 1
+fi
+log "   всё сходится: архивов $total, все отмечены как готовые"
+
 if [ "$DRY" -eq 1 ]; then
   log "это пробный прогон (--dry-run). Ничего не удалено."
   exit 0
 fi
 
-if [ "$YES" -ne 1 ]; then
+if [ "$YES" -eq 1 ]; then
+  log "!! --yes: подтверждение пропущено. Удаление необратимо."
+else
   if [ ! -t 0 ]; then
-    die "нет терминала для подтверждения — запусти с --yes"
+    die "нет терминала для подтверждения — запусти с --yes (только осознанно)"
   fi
-  echo
-  printf 'Удалить ВСЁ содержимое %s из Google Диска? [y/N] ' "$SRC"
+  cat <<WARN
+
+############################################################
+#  СТОП. ЭТО ОРИГИНАЛЫ ВАШИХ ФАЙЛОВ
+#
+#  Из $SRC будут удалены архивы Google Takeout — то, что Google
+#  собрал из вашего аккаунта. Восстановить их будет НЕЧЕМ.
+#
+#  Сверка выше говорит, что скрипт их обработал, но это не значит,
+#  что копии целы. Открой Яндекс и убедись сам:
+#    1) фото и документы открываются;
+#    2) одиночные .MOV/.wav на месте;
+#    3) объём на Диске похож на ожидаемый.
+############################################################
+WARN
+  printf '\nВы точно сделали копии и проверили их? [y/N] '
   read -r ans
   case "$ans" in
     y|Y|yes|YES) ;;
     *) log "отмена"; exit 1 ;;
+  esac
+
+  printf 'Чтобы удалить безвозвратно, напиши слово УДАЛИТЬ: '
+  read -r word
+  case "$word" in
+    УДАЛИТЬ|удалить|DELETE|delete) ;;
+    *) log "отмена: введено не УДАЛИТЬ"; exit 1 ;;
   esac
 fi
 
