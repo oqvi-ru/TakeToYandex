@@ -42,6 +42,7 @@ LOCK="${LOCK:-/tmp/takeout-extract.lock}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 EMBED_PY="$SCRIPT_DIR/embed.py"
 EXTRACT_LONG_PY="$SCRIPT_DIR/extract_long.py"
+LIB="$SCRIPT_DIR/lib.sh"
 
 UP_TRANSFERS="${UP_TRANSFERS:-4}"        # параллельных заливок (Яндекс не любит много)
 UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных проверок при заливке
@@ -110,11 +111,19 @@ fi
 # ---------- PHASE 0: проверки ----------
 log "=== PHASE 0: проверки"
 command -v rclone >/dev/null 2>&1 || die "rclone не установлен (см. README)"
+
+[ -f "$LIB" ] || die "нет $LIB (скачай lib.sh из репозитория)"
+. "$LIB"
+check_rclone_version || exit 1
 command -v 7z     >/dev/null 2>&1 || die "7z не установлен: apt install p7zip-full (см. README)"
 command -v jq     >/dev/null 2>&1 || die "jq не установлен: apt install jq (см. README)"
 
 rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
   || die "нет remote 'yandex' в конфиге rclone (см. README)"
+
+# Токен мог истечь, пока скрипт стоял. Лучше узнать это сейчас, чем после
+# получаса распаковки.
+check_remote_alive "источник" "$SRC" || exit 1
 
 [ -f "$EXTRACT_LONG_PY" ] \
   || die "нет $EXTRACT_LONG_PY (скачай embed.py и extract_long.py из репозитория)"
@@ -157,6 +166,9 @@ done < <(rclone lsf "$SRC" --files-only 2>/dev/null | grep -Ei '\.(zip|tgz|tar\.
 
 [ "${#ARCHIVES[@]}" -gt 0 ] || die "в $SRC не найдено архивов (.zip/.tgz/.tar.gz)"
 log "архивов найдено: ${#ARCHIVES[@]}"
+
+# Хватит ли места на Яндексе под распакованное. Обойти: ALLOW_LOW_SPACE=1
+check_dst_space "$SRC" "$DST" || die "недостаточно места на приёмнике (обойти: ALLOW_LOW_SPACE=1)"
 
 # Скачивает архив в WORK, если его ещё нет (или он недокачан).
 fetch_archive() {
@@ -357,7 +369,7 @@ for z in "${ARCHIVES[@]}"; do
   if ! rclone copy "$WORK/x" "$DST" \
         --transfers "$UP_TRANSFERS" --checkers "$UP_CHECKERS" \
         --tpslimit "$TPSLIMIT" --tpslimit-burst "$TPSLIMIT" \
-        --ignore-existing \
+        --size-only \
         --retries 20 --low-level-retries 50 \
         --stats 30s --stats-one-line; then
     log "!! не удалось залить: $z (возможно, лимит запросов Яндекса — 429)"
