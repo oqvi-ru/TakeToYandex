@@ -14,6 +14,9 @@
 #
 set -uo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+LIB="$SCRIPT_DIR/lib.sh"
+
 SRC="${SRC:-gdrive:Takeout}"            # откуда копируем
 DST="${DST:-yandex:Takeout}"            # куда копируем
 LOG="${LOG:-$HOME/takeout-download.log}" # лог (пишется и на экран, и в файл)
@@ -44,6 +47,10 @@ fi
 # ---------- проверки ----------
 command -v rclone >/dev/null 2>&1 || die "rclone не установлен (см. README)"
 
+[ -f "$LIB" ] || die "нет $LIB (скачай lib.sh из репозитория)"
+. "$LIB"
+check_rclone_version || exit 1
+
 rclone listremotes 2>/dev/null | grep -qx 'gdrive:' \
   || die "нет remote 'gdrive' в конфиге rclone (см. README, раздел «Настройка rclone»)"
 rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
@@ -51,6 +58,11 @@ rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
 
 log "=== размер источника"
 rclone size "$SRC" --fast-list || die "не удалось прочитать $SRC — он существует?"
+
+# Место проверяем до копирования, но не блокируем: если квота кончится,
+# rclone всё равно скажет об этом внятно. Здесь важно предупредить заранее.
+log "=== проверка места на приёмнике"
+ALLOW_LOW_SPACE=1 check_dst_space "$SRC" "$DST" || true
 
 rclone mkdir "$DST" || die "не удалось создать $DST"
 

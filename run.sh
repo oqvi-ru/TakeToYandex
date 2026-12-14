@@ -29,6 +29,7 @@ SESSION="${SESSION:-takeout}"
 
 SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh)
 PYFILES=(embed.py extract_long.py clean_sidecars.py)
+LIBS=(lib.sh)                          # общие проверки, подключаются из скриптов
 
 ACTION=""
 FG=0
@@ -49,6 +50,8 @@ ACTION_NAMES=(
 usage() {
   sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
 }
+
+ORIG_ARGS=("$@")
 
 while [ "$#" -gt 0 ]; do
   a="$1"
@@ -109,6 +112,50 @@ confirm() {
   esac
 }
 
+# ---------- самообновление ----------
+# Раньше run.sh качал 02-extract.sh, не зная про новые помощники, и падал на
+# «нет embed.py». Теперь сначала обновляем себя и перезапускаемся, и только
+# потом скачиваем остальное.
+#
+# В git-копии себя не трогаем: это рабочая копия разработчика.
+self_update() {
+  [ "$UPDATE" -eq 1 ] || return 0
+  [ "${TAKEOUT_SELF_UPDATED:-0}" = "1" ] && return 0
+  [ -d "$DIR/.git" ] && return 0
+
+  local self tmp
+  self="$DIR/$(basename "$0")"
+  tmp="$DIR/.run.sh.new.$$"
+
+  if ! curl -fsSL "$RAW/run.sh" -o "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+
+  if ! bash -n "$tmp" 2>/dev/null; then
+    echo "  !! свежий run.sh с битым синтаксисом — остаюсь на текущем" >&2
+    rm -f "$tmp"
+    return 0
+  fi
+
+  if [ -f "$self" ] \
+     && [ "$(wc -c <"$tmp" 2>/dev/null)" = "$(wc -c <"$self" 2>/dev/null)" ] \
+     && cmp -s "$tmp" "$self" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+
+  say "run.sh обновился в репозитории — перезапускаюсь на новой версии"
+  chmod +x "$tmp" 2>/dev/null || true
+  if ! mv -f "$tmp" "$self" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  TAKEOUT_SELF_UPDATED=1 exec bash "$self" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+}
+
+self_update
+
 # ---------- выбор действия ----------
 if [ -z "$ACTION" ]; then
   if [ ! -t 0 ]; then
@@ -162,7 +209,7 @@ fi
 # ---------- обновление скриптов ----------
 if [ "$UPDATE" -eq 1 ]; then
   say "обновляю скрипты из репозитория"
-  for s in "${SCRIPTS[@]}" "${PYFILES[@]}"; do
+  for s in "${SCRIPTS[@]}" "${PYFILES[@]}" "${LIBS[@]}"; do
     if curl -fsSL "$RAW/$s" -o "$DIR/$s" 2>/dev/null; then
       case "$s" in
         *.sh)
@@ -195,7 +242,7 @@ else
   say "обновление пропущено (--no-update)"
 fi
 
-for s in "${SCRIPTS[@]}" "${PYFILES[@]}"; do
+for s in "${SCRIPTS[@]}" "${PYFILES[@]}" "${LIBS[@]}"; do
   if [ ! -f "$DIR/$s" ]; then
     echo "!! нет $DIR/$s — скачай скрипты из $REPO" >&2
     exit 1
