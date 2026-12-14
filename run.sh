@@ -7,6 +7,7 @@
 #   bash run.sh 2            # сразу действие 2 (распаковать архивы с Яндекса)
 #   bash run.sh 3            # сразу действие 3 (почистить Google Диск)
 #   bash run.sh 4            # сразу действие 4 (Google → распаковать → Яндекс)
+#   bash run.sh 5            # сразу действие 5 (то же, но в один проход)
 #   bash run.sh 0            # выход
 #
 # Модификаторы:
@@ -27,8 +28,8 @@ DIR="${DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 WORK="${WORK:-/srv/takeout}"
 SESSION="${SESSION:-takeout}"
 
-SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh)
-PYFILES=(embed.py extract_long.py clean_sidecars.py)
+SCRIPTS=(01-download.sh 02-extract.sh 03-direct.sh 04-clean-gdrive.sh 05-single-pass.sh)
+PYFILES=(embed.py extract_long.py clean_sidecars.py sidecars_to_meta.py)
 
 ACTION=""
 FG=0
@@ -44,16 +45,17 @@ ACTION_NAMES=(
   [2]="Распаковать архивы с Яндекса"
   [3]="Почистить Google Диск от архивов Takeout"
   [4]="Google → распаковать → Яндекс (без копии архивов)"
+  [5]="Google → Яндекс в один проход (JSON в Takeout/metadata)"
 )
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR==1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "$0"
 }
 
 while [ "$#" -gt 0 ]; do
   a="$1"
   case "$a" in
-    0|1|2|3|4)     ACTION="$a" ;;
+    0|1|2|3|4|5)   ACTION="$a" ;;
     --fg)          FG=1 ;;
     --reset)       RESET=1 ;;
     --force)       FORCE=1 ;;
@@ -84,6 +86,7 @@ menu() {
   2  Распаковать архивы с Яндекса
   3  Почистить Google Диск от архивов Takeout
   4  Google → распаковать → Яндекс (без копии архивов)
+  5  Google → Яндекс в один проход (JSON в Takeout/metadata)
 
   0  Выход
 
@@ -112,7 +115,7 @@ confirm() {
 # ---------- выбор действия ----------
 if [ -z "$ACTION" ]; then
   if [ ! -t 0 ]; then
-    echo "!! нет терминала для меню. Укажи действие: bash run.sh 1|2|3|4" >&2
+    echo "!! нет терминала для меню. Укажи действие: bash run.sh 1|2|3|4|5" >&2
     exit 2
   fi
   banner
@@ -121,7 +124,7 @@ if [ -z "$ACTION" ]; then
     printf 'Выбери пункт: '
     read -r choice
     case "$choice" in
-      0|1|2|3|4) ACTION="$choice"; break ;;
+      0|1|2|3|4|5) ACTION="$choice"; break ;;
       *) echo "нет такого пункта: $choice" ;;
     esac
   done
@@ -133,7 +136,7 @@ if [ "$ACTION" = "0" ]; then
 fi
 
 # ---------- уже что-то запущено? ----------
-RUN_PAT='(bash|/bin/bash) [^ ]*(01-download|02-extract|03-direct|04-clean-gdrive)\.sh'
+RUN_PAT='(bash|/bin/bash) [^ ]*(01-download|02-extract|03-direct|04-clean-gdrive|05-single-pass)\.sh'
 running=$(ps -eo pid=,args= 2>/dev/null | grep -E "$RUN_PAT" || true)
 if [ -n "$running" ]; then
   echo
@@ -144,7 +147,7 @@ if [ -n "$running" ]; then
     exit 1
   fi
   say "останавливаю старые процессы"
-  pkill -f '(bash|/bin/bash) .*(01-download|02-extract|03-direct|04-clean-gdrive)\.sh' 2>/dev/null || true
+  pkill -f '(bash|/bin/bash) .*(01-download|02-extract|03-direct|04-clean-gdrive|05-single-pass)\.sh' 2>/dev/null || true
   pkill -f "rclone .*${WORK}" 2>/dev/null || true
   pkill -f 'rclone .*yandex:Takeout' 2>/dev/null || true
   pkill -f 'rclone .*gdrive:Takeout' 2>/dev/null || true
@@ -221,6 +224,7 @@ case "$ACTION" in
   2) SCRIPT="02-extract.sh";  ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
   3) SCRIPT="04-clean-gdrive.sh"; ARGS=(); [ "$YES" -eq 1 ] && ARGS+=(--yes) ;;
   4) SCRIPT="03-direct.sh";   ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
+  5) SCRIPT="05-single-pass.sh"; ARGS=(); [ "${#PASS[@]}" -gt 0 ] && ARGS=("${PASS[@]}") ;;
 esac
 
 CMD="$(printf '%q' "$DIR/$SCRIPT")"

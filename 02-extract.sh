@@ -16,9 +16,14 @@
 # часто оказываются в других архивах, чем сами фото. Один проход в таком
 # случае не может сопоставить файл с его метаданными.
 #
+# Режим --single-pass (действие 5) отказывается от этой точности: архив
+# качается один раз, метаданные не встраиваются, а JSON складываются в
+# подпапку META_DIR (по умолчанию Takeout/metadata) — см. sidecars_to_meta.py.
+#
 # Использование:
 #   bash 02-extract.sh                  # полный цикл (A + B)
 #   bash 02-extract.sh --no-embed       # без метаданных, JSON заливаются как есть
+#   bash 02-extract.sh --single-pass    # один проход: JSON в папку META_DIR
 #   bash 02-extract.sh --dedupe         # + показать найденные дубли
 #   bash 02-extract.sh --dedupe --yes   # + реально удалить дубли
 #   bash 02-extract.sh --skip-harvest   # не скачивать архивы ради JSON (индекс готов)
@@ -26,7 +31,8 @@
 # Скрипт можно прерывать и запускать заново: проход A продолжается с места
 # остановки, проход B пропускает уже обработанные архивы.
 #
-# Рядом должны лежать embed.py и extract_long.py — их скачивает run.sh.
+# Рядом должны лежать embed.py, extract_long.py и sidecars_to_meta.py —
+# их скачивает run.sh.
 #
 set -uo pipefail
 
@@ -42,6 +48,7 @@ LOCK="${LOCK:-/tmp/takeout-extract.lock}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 EMBED_PY="$SCRIPT_DIR/embed.py"
 EXTRACT_LONG_PY="$SCRIPT_DIR/extract_long.py"
+SIDECARS_PY="$SCRIPT_DIR/sidecars_to_meta.py"
 
 UP_TRANSFERS="${UP_TRANSFERS:-4}"        # параллельных заливок (Яндекс не любит много)
 UP_CHECKERS="${UP_CHECKERS:-4}"          # параллельных проверок при заливке
@@ -52,6 +59,8 @@ DL_CUTOFF="${DL_CUTOFF:-64M}"            # с какого размера вкл
 EMBED="${EMBED:-1}"                      # 1 — встраивать метаданные в файлы
 LOOSE_MODE="${LOOSE_MODE:-move}"         # move — перенести .MOV/.wav, copy — скопировать
 SKIP_HARVEST="${SKIP_HARVEST:-0}"        # 1 — не собирать сайдкары (индекс уже готов)
+SINGLE_PASS="${SINGLE_PASS:-0}"          # 1 — один проход, JSON в папку META_DIR
+META_DIR="${META_DIR:-metadata}"         # имя папки для JSON в режиме одного прохода
 
 YES=0
 DEDUPE=0
@@ -61,12 +70,16 @@ usage() {
 02-extract.sh — распаковка архивов Google Takeout на Яндекс.Диске.
 
 Использование:
-  bash 02-extract.sh [--dedupe] [--yes] [--no-embed] [--skip-harvest]
+  bash 02-extract.sh [--dedupe] [--yes] [--no-embed] [--skip-harvest] [--single-pass]
 
   --dedupe     найти дубли по md5 (одинаковое содержимое в одной папке)
   --yes        разрешить удаление (без него всё работает в режиме показа)
   --no-embed   не встраивать метаданные, JSON-сайдкары залить как есть
   --skip-harvest  не собирать сайдкары (если индекс WORK/meta уже готов)
+  --single-pass   один проход: не собирать сайдкары со всех архивов и не
+                  встраивать метаданные, а сложить JSON в папку META_DIR
+                  (по умолчанию Takeout/metadata). Экономит второе
+                  скачивание каждого архива.
   -h, --help   показать эту справку
 
 Переменные окружения:
@@ -74,6 +87,7 @@ usage() {
   DST   куда распаковывать      (по умолчанию yandex:GoogleTakeout)
   WORK  локальная рабочая папка (по умолчанию /srv/takeout)
   LOG   файл лога               (по умолчанию ~/takeout-extract.log)
+  META_DIR  имя папки для JSON в режиме --single-pass (по умолчанию metadata)
 EOF
 }
 
@@ -83,6 +97,7 @@ for arg in "$@"; do
     --yes|-y)      YES=1 ;;
     --no-embed)    EMBED=0 ;;
     --skip-harvest) SKIP_HARVEST=1 ;;
+    --single-pass) SINGLE_PASS=1; EMBED=0 ;;
     -h|--help)     usage; exit 0 ;;
     *) echo "неизвестный аргумент: $arg (см. --help)" >&2; exit 2 ;;
   esac
@@ -100,6 +115,11 @@ log "архивы:   $SRC"
 log "приёмник: $DST"
 log "рабочая:  $WORK"
 log "лог:      $LOG"
+if [ "$SINGLE_PASS" -eq 1 ]; then
+  log "режим:    один проход, JSON → Takeout/$META_DIR (без exiftool)"
+else
+  log "режим:    два прохода, метаданные встраиваются в файлы"
+fi
 
 # ---------- защита от второго экземпляра ----------
 if command -v flock >/dev/null 2>&1; then
@@ -118,6 +138,13 @@ rclone listremotes 2>/dev/null | grep -qx 'yandex:' \
 
 [ -f "$EXTRACT_LONG_PY" ] \
   || die "нет $EXTRACT_LONG_PY (скачай embed.py и extract_long.py из репозитория)"
+
+if [ "$SINGLE_PASS" -eq 1 ]; then
+  [ -f "$SIDECARS_PY" ] \
+    || die "нет $SIDECARS_PY (скачай sidecars_to_meta.py из репозитория)"
+  command -v python3 >/dev/null 2>&1 \
+    || die "python3 не установлен: apt install python3"
+fi
 
 if [ "$EMBED" -eq 1 ]; then
   [ -f "$EMBED_PY" ] \
@@ -260,7 +287,11 @@ if [ "$EMBED" -eq 1 ] && [ "$SKIP_HARVEST" -eq 0 ]; then
 elif [ "$EMBED" -eq 1 ]; then
   log "=== PHASE A пропущен (--skip-harvest): использую готовый индекс $META"
 else
-  log "=== PHASE A пропущен (--no-embed)"
+  if [ "$SINGLE_PASS" -eq 1 ]; then
+    log "=== PHASE A пропущен (режим одного прохода)"
+  else
+    log "=== PHASE A пропущен (--no-embed)"
+  fi
 fi
 
 # ---------- PHASE B: распаковка ----------
@@ -341,7 +372,14 @@ for z in "${ARCHIVES[@]}"; do
     printf '%s\n' "$z" > "$WORK/.current"
   fi
 
-  if [ "$EMBED" -eq 1 ]; then
+  if [ "$SINGLE_PASS" -eq 1 ]; then
+    log "  раскладываю JSON-сайдкары в $META_DIR ..."
+    if ! python3 "$SIDECARS_PY" "$WORK/x" "$META_DIR"; then
+      log "!! не удалось разложить JSON в $META_DIR"
+      log "   архив оставлен в $WORK/$z, распакованное — в $WORK/x"
+      exit 1
+    fi
+  elif [ "$EMBED" -eq 1 ]; then
     log "  встраиваю метаданные (exiftool)..."
     harvest_tree "$WORK/x"
     if embed_tree "$WORK/x"; then
